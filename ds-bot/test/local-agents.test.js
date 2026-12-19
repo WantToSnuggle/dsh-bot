@@ -1215,6 +1215,19 @@ test('routes and modes', () => {
   assert.equal(cliMode('acp', 'workspace-write'), undefined)
 })
 
+test('Doubao CLI maps permission presets onto its advertised ACP modes', () => {
+  const spec = ENGINES['local-doubao-cli']
+  assert.equal(spec.kind, 'acp')
+  assert.equal(spec.command, 'doubao')
+  assert.deepEqual(spec.args, ['acp', 'serve'])
+  assert.deepEqual(spec.version, ['--version'])
+  assert.equal(spec.signIn, 'doubao login')
+  const advertised = ['default', 'auto', 'plan', 'bypass_permissions'].map(id => ({ id }))
+  assert.equal(acpMode('read-only', advertised, spec.modes), 'plan')
+  assert.equal(acpMode('workspace-write', advertised, spec.modes), 'auto')
+  assert.equal(acpMode('danger-full-access', advertised, spec.modes), 'bypass_permissions')
+})
+
 test('ACP selects full_access only for the full-access preset', () => {
   const modes = [{ id: 'full_access' }]
   assert.equal(acpMode('read-only', modes), undefined)

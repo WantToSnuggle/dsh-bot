@@ -184,6 +184,18 @@ const CLIS = {
   'mistral-vibe': { name: 'Mistral Vibe', kind: 'acp', command: 'vibe-acp', args: [], version: ['--version'], signIn: 'vibe' },
   'junie': { name: 'Junie', kind: 'acp', command: 'junie', args: ['--acp=true'], version: ['--version'], signIn: 'junie' },
   'iflow': { name: 'iFlow CLI', kind: 'acp', command: 'iflow', args: ['--experimental-acp'], version: ['--version'], signIn: 'iflow' },
+  // Doubao CLI advertises the ACP modes default (Always ask), auto (Ask when
+  // risky), plan and bypass_permissions; map DS Bot's presets onto them explicitly.
+  // `auth status --verify` prints Chinese status lines and exits 0 when signed in.
+  'doubao-cli': {
+    name: 'Doubao CLI', kind: 'acp', command: 'doubao', args: ['acp', 'serve'], version: ['--version'], signIn: 'doubao login',
+    signedIn: { args: ['auth', 'status', '--verify'] },
+    modes: {
+      'read-only': ['plan'],
+      'workspace-write': ['auto'],
+      'danger-full-access': ['bypass_permissions'],
+    },
+  },
 }
 
 // route -> engine, e.g. 'local-codex-cli'. `id` is the CLI's name without the prefix.

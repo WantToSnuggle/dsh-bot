@@ -594,6 +594,30 @@ test('probeSignIn parses JSON status, auth error phrases, and credential file fa
   assert.equal(await probeSignIn(silent, check, { home: join(root, 'empty-home') }), null)
 })
 
+test('probeSignIn reads Doubao CLI Chinese auth status lines', async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'dsb-doubao-signin-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const script = (name, body) => {
+    const file = join(root, name)
+    writeFileSync(file, `#!/usr/bin/env node\n${body}\n`)
+    chmodSync(file, 0o755)
+    if (process.platform === 'win32') {
+      const cmd = `${file}.cmd`
+      writeFileSync(cmd, `@ECHO off\r\n"${process.execPath}" "${file}" %*\r\n`)
+      return cmd
+    }
+    return file
+  }
+  const check = ENGINES['local-doubao-cli'].signedIn
+  assert.deepEqual(check, { args: ['auth', 'status', '--verify'] })
+  const signedIn = script('doubao-in.mjs', 'console.log("登录成功，账号已通过验证\\n用户 ID：10001\\n设备 ID：20002")')
+  const signedOut = script('doubao-out.mjs', 'console.error("未登录，请先运行 doubao login"); process.exit(1)')
+  const expired = script('doubao-expired.mjs', 'console.error("登录已过期，请重新登录"); process.exit(1)')
+  assert.equal(await probeSignIn(signedIn, check), true)
+  assert.equal(await probeSignIn(signedOut, check), false)
+  assert.equal(await probeSignIn(expired, check), false)
+})
+
 test('Devin CLI falls back to credentials.toml on status timeout, while explicit logout still wins', async (t) => {
   const { signedIn } = ENGINES['local-devin-cli']
   const root = mkdtempSync(join(tmpdir(), 'dsb-devin-signin-'))

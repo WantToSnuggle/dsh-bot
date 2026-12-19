@@ -56,6 +56,7 @@ export const AGENT_BADGES = {
   'mistral-vibe': ['MV', 'orange'],
   'junie': ['JN', 'green'],
   'iflow': ['IF', 'cyan'],
+  'doubao-cli': ['DB', 'blue'],
 }
 const CUSTOM = ['AC', 'rose']
 

@@ -49971,7 +49971,8 @@ var AGENT_BADGES = {
   "auggie": ["AU", "violet"],
   "mistral-vibe": ["MV", "orange"],
   "junie": ["JN", "green"],
-  "iflow": ["IF", "cyan"]
+  "iflow": ["IF", "cyan"],
+  "doubao-cli": ["DB", "blue"]
 };
 var CUSTOM = ["AC", "rose"];
 var logoOf = (engine) => {
