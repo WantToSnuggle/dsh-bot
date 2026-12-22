@@ -32,6 +32,7 @@ export const TOP_LEVEL_ONLY_TOOLS = new Set([
   'task_read',
   'use_pack',
   'drop_pack',
+  'mcp_tools',
   // Code mode itself
   'run_code',
   'wait_for_script',

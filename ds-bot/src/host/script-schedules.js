@@ -13,7 +13,7 @@ import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { scopeTarget } from '@deepseek-ai/dsh-scope'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { ToolExecutionPipeline } from '@deepseek-ai/dsh-tools/pipeline'
-import { VAULT_SHELL_TOOL } from './constants.js'
+import { MCP_TOOLS_TOOL, VAULT_SHELL_TOOL } from './constants.js'
 import { removeFileWithRetry, replaceFile, writeFileFlushed } from './files.js'
 import { GROUP_SCHEDULE_LOCKED, redactDeep } from './secrets.js'
 import { serviceOf } from './services.js'
@@ -56,7 +56,7 @@ const DISALLOWED_SCRIPT_TOOLS = new Set([
   'ask_user', 'show_view', 'present', 'open_canvas', 'open_reader', 'prepare_ds_bot_issue',
   'request_secret', 'request_connector', 'retry_connector',
   'save_capability', 'delete_capability', 'attach_capability', 'detach_capability',
-  'use_pack', 'drop_pack',
+  'use_pack', 'drop_pack', MCP_TOOLS_TOOL,
   'subagent', 'subagent_fork',
   'install_plugin', 'uninstall_plugin', 'plugin_manager',
   'bot_remember', 'bot_forget',

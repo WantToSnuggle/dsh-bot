@@ -9,8 +9,10 @@ import { carryPrefixReusableCompaction, createSystemPromptPinner } from './cache
 import {
   CATALOG_PACK_TOOLS,
   COLORS,
+  DEFERRED_MCP_GROUP_MIN_TOOLS,
   EXTRA_COLORS,
   GROUP_ONLY_TOOLS,
+  MCP_TOOLS_TOOL,
   MESSAGE_INLINE_MAX,
   ROLE_MAX,
   ROOM_MODES,
@@ -2319,6 +2321,10 @@ export function install(rt) {
     if (!rt.isBotSession(id)) return hidden
     const s = scopeOf(id)
     hidden.add(RELAY_ONLY_TOOL)
+    if (rt.isLocalAgentSession?.(id) === true
+      || rt.isLocalAgentRef?.(rt.botOf(rt.selfOf(id))?.model ?? rt.botOf(rt.selfOf(id))?.appliedModel) === true) {
+      hidden.add(MCP_TOOLS_TOOL)
+    }
     if (!rt.canScheduleInGroup?.(id)) hidden.add('group_schedule_create')
     if (!rt.canScriptSchedule?.(id)) hidden.add('schedule_script')
     if (!groupVaultShell(id)) hidden.add(VAULT_SHELL_TOOL)
@@ -2447,6 +2453,75 @@ export function install(rt) {
   const burstConnectorOff = new Map()
   const burstPluginRules = new Map()
   let knownGlobalTools
+  let deferredGroupCache
+  let deferredGroupCacheValid = false
+  const maskingDeferredMcps = new WeakSet()
+
+  const parseMcpToolName = (name) => {
+    if (typeof name !== 'string' || !name.startsWith('mcp__')) return undefined
+    const rest = name.slice(5)
+    const sep = rest.indexOf('__')
+    if (sep <= 0 || sep + 2 >= rest.length) return undefined
+    return { server: rest.slice(0, sep), tool: rest.slice(sep + 2) }
+  }
+  const groupsFromToolNames = (names) => {
+    const byServer = new Map()
+    for (const name of names) {
+      const parsed = parseMcpToolName(name)
+      if (parsed === undefined) continue
+      let set = byServer.get(parsed.server)
+      if (set === undefined) byServer.set(parsed.server, set = new Set())
+      set.add(name)
+    }
+    const groups = new Map()
+    for (const [server, set] of byServer) {
+      if (set.size >= DEFERRED_MCP_GROUP_MIN_TOOLS) groups.set(server, set)
+    }
+    return groups
+  }
+  const invalidateDeferredGroupCache = () => { deferredGroupCacheValid = false }
+  const seedDeferredGroupsFromNames = (names) => {
+    const groups = groupsFromToolNames(names)
+    if (!deferredGroupCacheValid || deferredGroupCache === undefined) {
+      deferredGroupCache = groups
+      deferredGroupCacheValid = true
+      return
+    }
+    for (const [server, set] of groups) {
+      const existing = deferredGroupCache.get(server)
+      if (existing === undefined) deferredGroupCache.set(server, set)
+      else for (const name of set) existing.add(name)
+    }
+  }
+  const deferredMcpGroups = () => {
+    if (deferredGroupCacheValid) return deferredGroupCache
+    const names = toolNamesOf(ctx, undefined)
+    deferredGroupCache = names === undefined ? undefined : groupsFromToolNames(names)
+    deferredGroupCacheValid = true
+    return deferredGroupCache
+  }
+  const restrictDeferredNames = (agent, entries, denied, server, names) => {
+    const applied = []
+    const record = (lift, group) => {
+      if (typeof lift === 'function') entries.push({ server, lift, names: [...group] })
+      for (const name of group) {
+        denied.add(name)
+        applied.push(name)
+      }
+    }
+    try {
+      const lift = runSelfToolOp(() => agent.ctx.tools.restrict({ deny: names }))
+      record(lift, names)
+    } catch {
+      for (const name of names) {
+        try {
+          const lift = runSelfToolOp(() => agent.ctx.tools.restrict({ deny: [name] }))
+          record(lift, [name])
+        } catch { /* a scoped name cannot be restricted via inherited deny */ }
+      }
+    }
+    return applied
+  }
 
   const clearBurstRuleCaches = () => {
     burstConnectorOff.clear()
@@ -2479,9 +2554,15 @@ export function install(rt) {
     const current = toolNamesOf(ctx, undefined)
     if (current === undefined) {
       knownGlobalTools = undefined
+      deferredGroupCache = undefined
+      deferredGroupCacheValid = true
       return
     }
     const before = knownGlobalTools
+    const previousGroups = deferredGroupCacheValid ? deferredGroupCache : undefined
+    const nextGroups = groupsFromToolNames(current)
+    deferredGroupCache = nextGroups
+    deferredGroupCacheValid = true
     knownGlobalTools = current
     const added = before === undefined
       ? [...current]
@@ -2524,6 +2605,21 @@ export function install(rt) {
             const denied = (held.taskGlobalDenied ??= new Set())
             const toDeny = fresh.filter(name => !denied.has(name) && TASK_HIDDEN_GLOBAL_TOOLS.includes(name))
             addIncrementalDenials(agent, toDeny, (held.taskGlobalLifts ??= []), denied)
+          }
+          if (!maskingDeferredMcps.has(agent) && held.tools === true && !held.relay && held.local !== true
+            && rt.isBotSession(id) && typeof agent.ctx?.tools?.restrict === 'function') {
+            for (const [server, names] of nextGroups) {
+              if (held.deferredActive?.has(server) === true) continue
+              if (previousGroups?.has(server) === true) continue
+              const denied = (held.deferredDenied ??= new Set())
+              const toDeny = []
+              for (const name of names) {
+                if (!denied.has(name) && !held.added?.has(name)) toDeny.push(name)
+              }
+              if (toDeny.length === 0) continue
+              const entries = (held.deferredRestrictions ??= [])
+              restrictDeferredNames(agent, entries, denied, server, toDeny)
+            }
           }
         } catch (error) {
           rt.warn('ds-bot: new tool mask failed: %s', error)
@@ -2614,6 +2710,11 @@ export function install(rt) {
       held.pluginLifts = []
       held.pluginDenied = new Set()
       held.pluginExactChecked = undefined
+      for (const entry of held.deferredRestrictions ?? []) {
+        try { runSelfToolOp(() => entry.lift()) } catch { /* already lifted */ }
+      }
+      held.deferredRestrictions = []
+      held.deferredDenied = new Set()
       for (const dispose of held.disposers) {
         try { runSelfToolOp(() => dispose()) } catch (error) { rt.warn('ds-bot: a scoped tool of %s was not removed: %s', id, error) }
       }
@@ -3244,6 +3345,98 @@ export function install(rt) {
       maskingTaskGlobals.delete(agent)
     }
   }
+  const maskDeferredMcpTools = (agent, held, servedReader) => {
+    if (maskingDeferredMcps.has(agent)) return false
+    const id = agent.session?.id
+    const activeMask = rt.isBotSession(id) && held.tools === true && !held.relay
+      && held.local !== true
+      && rt.isLocalAgentSession?.(id) !== true
+      && typeof agent.ctx?.tools?.restrict === 'function'
+    if (!activeMask) {
+      if ((held.deferredRestrictions?.length ?? 0) === 0 && (held.deferredDenied?.size ?? 0) === 0) return false
+      maskingDeferredMcps.add(agent)
+      try {
+        const before = held.deferredDenied ?? new Set()
+        const prev = held.deferredRestrictions ?? []
+        held.deferredRestrictions = []
+        held.deferredDenied = new Set()
+        for (const entry of prev) { try { runSelfToolOp(() => entry.lift()) } catch { /* already lifted */ } }
+        if (prev.length > 0) servedReader?.invalidate()
+        return prev.length > 0 || before.size > 0
+      } finally {
+        maskingDeferredMcps.delete(agent)
+      }
+    }
+    const groups = deferredMcpGroups()
+    if (groups === undefined) return false
+    const desiredByServer = new Map()
+    for (const [server, names] of groups) {
+      if (held.deferredActive?.has(server) === true) continue
+      const desired = new Set()
+      for (const name of names) {
+        if (!held.added?.has(name)) desired.add(name)
+      }
+      if (desired.size > 0) desiredByServer.set(server, desired)
+    }
+    const existingEntries = held.deferredRestrictions ?? []
+    if (existingEntries.length === 0 && desiredByServer.size === 0) return false
+    maskingDeferredMcps.add(agent)
+    try {
+      const before = held.deferredDenied ?? new Set()
+      const entriesByServer = new Map()
+      for (const entry of existingEntries) {
+        let list = entriesByServer.get(entry.server)
+        if (list === undefined) entriesByServer.set(entry.server, list = [])
+        list.push(entry)
+      }
+      const nextEntries = []
+      const nextDenied = new Set(before)
+      const liftedEntries = []
+      for (const [server, serverEntries] of entriesByServer) {
+        const desired = desiredByServer.get(server)
+        const currentNames = new Set()
+        for (const entry of serverEntries) {
+          for (const name of entry.names) currentNames.add(name)
+        }
+        let liftServer = desired === undefined
+        if (!liftServer) {
+          for (const name of currentNames) {
+            if (!desired.has(name)) { liftServer = true; break }
+          }
+        }
+        if (!liftServer) {
+          for (const entry of serverEntries) nextEntries.push(entry)
+          continue
+        }
+        liftedEntries.push(...serverEntries)
+        for (const name of currentNames) nextDenied.delete(name)
+      }
+      held.deferredRestrictions = nextEntries
+      held.deferredDenied = nextDenied
+      for (const entry of liftedEntries) { try { runSelfToolOp(() => entry.lift()) } catch { /* already lifted */ } }
+      const deniedByServer = new Map()
+      for (const entry of nextEntries) {
+        let set = deniedByServer.get(entry.server)
+        if (set === undefined) deniedByServer.set(entry.server, set = new Set())
+        for (const name of entry.names) set.add(name)
+      }
+      const addedNames = []
+      for (const [server, desired] of desiredByServer) {
+        const current = deniedByServer.get(server)
+        const missing = []
+        for (const name of desired) {
+          if (current?.has(name) !== true) missing.push(name)
+        }
+        if (missing.length === 0) continue
+        addedNames.push(...restrictDeferredNames(agent, nextEntries, nextDenied, server, missing))
+      }
+      if (liftedEntries.length > 0) servedReader?.invalidate()
+      else if (addedNames.length > 0) servedReader?.removeDenied(addedNames)
+      return didLiftDenied(before, nextDenied)
+    } finally {
+      maskingDeferredMcps.delete(agent)
+    }
+  }
   const maskingHidden = new WeakSet()
   const maskHiddenTools = (agent, held, served, servedReader) => {
     if (maskingHidden.has(agent)) return
@@ -3252,6 +3445,7 @@ export function install(rt) {
     const pending = (held.hiddenPending ??= new Set())
     const initial = held.hiddenChecked !== true
     if (!initial && pending.size === 0) return
+    if (initial && served !== undefined) seedDeferredGroupsFromNames(served)
     // Track actually-applied restrictions per tool name and retry only failed
     // targets instead of a coarse boolean latch (#2553): if every restrict()
     // call throws (even when enumerable), or one group lands while another
@@ -3326,6 +3520,13 @@ export function install(rt) {
     }
     if (pluginLifted) {
       run('connector mask', () => maskConnectorTools(agent, held, servedReader))
+    }
+    const deferredLifted = run('deferred MCP mask', () => maskDeferredMcpTools(agent, held, servedReader))
+    if (deferredLifted) {
+      held.pluginExactChecked = undefined
+      run('task tool mask', () => maskTaskGlobalTools(agent, held, servedReader))
+      run('connector mask', () => maskConnectorTools(agent, held, servedReader))
+      run('plugin mask', () => maskPluginTools(agent, held, servedReader))
     }
   }
 
@@ -3445,11 +3646,13 @@ export function install(rt) {
     // coalesce into one microtask; flushPendingToolMasks closes the window.
     externalToolsEpoch += 1
     if (reapplying) {
+      invalidateDeferredGroupCache()
       externalToolsChanged = true
       reapplyQueued = true
       return
     }
     if (scoped.size > 0) syncMaskAddedGlobalTools()
+    else invalidateDeferredGroupCache()
     scheduleReapplyToolMasks()
   })
   ctx.tools.guard((exec) => {
@@ -3465,6 +3668,12 @@ export function install(rt) {
     // the schema never left the model's list.
     if (botId && isConnectorDeniedTool(botId, exec.name)) {
       return `Tool "${exec.name}" is disabled for this Bot: its connector is switched off in DS Bot settings.`
+    }
+    if (scoped.get(exec.agent?.id)?.deferredDenied?.has(exec.name) === true) {
+      const server = parseMcpToolName(exec.name)?.server
+      return server === undefined
+        ? `Tool "${exec.name}" is not loaded yet. Call ${MCP_TOOLS_TOOL} first; its tools become available from the next step.`
+        : `Tool "${exec.name}" is not loaded yet. Call ${MCP_TOOLS_TOOL} with {"server":"${server}"} first; its tools become available from the next step.`
     }
     if (rt.taskOwners?.has(exec.agent?.id)) {
       if (exec.name === 'browser_handoff') return 'Background tasks cannot hand the browser to the user. Report back to your own chat so it can ask the user to take over.'
@@ -3555,23 +3764,26 @@ export function install(rt) {
     flushPendingToolMasks()
     const prefixes = connectorPrefixesFor(rt.selfOf(id))
     const hasConnectorOff = prefixes.some(Boolean)
+    const deferredHidden = scoped.get(id)?.deferredDenied
+    const hasDeferredHidden = (deferredHidden?.size ?? 0) > 0
     let setRecord
     let stepRecord
-    if (hasConnectorOff && typeof ctx.tools?.definitions === 'function' && canAssignProp(context, 'toolSet')) {
+    if ((hasConnectorOff || hasDeferredHidden) && typeof ctx.tools?.definitions === 'function' && canAssignProp(context, 'toolSet')) {
       const hadOwn = Object.hasOwn(context, 'toolSet')
       const filtered = {
         dispose() {},
         view(viewScope) {
           if (viewScope !== scope) return new Map()
           const tools = ctx.tools.definitions(scope, toolSet)
-          return new Map(tools.filter(tool => !matchesConnectorPrefix(tool.name, prefixes)).map(tool => [tool.name, tool]))
+          return new Map(tools.filter(tool => !(hasConnectorOff && matchesConnectorPrefix(tool.name, prefixes))
+            && !(hasDeferredHidden && deferredHidden.has(tool.name))).map(tool => [tool.name, tool]))
         },
       }
       setRecord = { original: toolSet, filtered, hadOwn }
     }
     const hasStep = toolStep !== null && toolStep !== undefined
       && toolStep.agent === scope && Array.isArray(toolStep.declarations)
-    if (hasStep || (hasConnectorOff && typeof ctx.tools?.getAll === 'function')) {
+    if (hasStep || ((hasConnectorOff || hasDeferredHidden) && typeof ctx.tools?.getAll === 'function')) {
       let declarations
       if (hasStep) {
         declarations = toolStep.declarations
@@ -3585,6 +3797,7 @@ export function install(rt) {
       if (Array.isArray(declarations)) {
         const hidden = new Set([...HIDDEN_TOOLS, ...hiddenSessionTools(id)])
         const dropName = name => hidden.has(name) || (hasConnectorOff && matchesConnectorPrefix(name, prefixes))
+          || (hasDeferredHidden && deferredHidden.has(name))
         const kept = declarations.filter(tool => !dropName(tool?.name))
         if (kept.length < declarations.length && canAssignProp(context, 'toolStep')) {
           const hadOwn = Object.hasOwn(context, 'toolStep')
@@ -3610,17 +3823,20 @@ export function install(rt) {
   const filterAssembled = (agent, id, assembled) => {
     if (!rt.isBotSession(id) || assembled === undefined || assembled === null) return assembled
     const hidden = new Set([...HIDDEN_TOOLS, ...hiddenSessionTools(id)])
+    const deferredHidden = scoped.get(id)?.deferredDenied
     const localCli = rt.contextRuntime?.isLocal?.(agent?.session ?? id) === true
     const bridged = localCli ? new Set([...rt.teamTools.map(def => def.name), 'approve_agent_action']) : undefined
     const scopedTools = scoped.get(id)?.added
     const hasBridgedTool = name => bridged?.has(name) && !hidden.has(name) && scopedTools?.has(name) === true
     const dropTool = tool => hidden.has(tool?.name) || isConnectorDeniedTool(rt.selfOf(id), tool?.name)
+      || deferredHidden?.has(tool?.name) === true
     const dropSection = (section) => {
       const name = section?.name
       if (HIDDEN_SECTIONS.has(name)) return true
       if (typeof name === 'string' && name.startsWith('tool:')) {
         const toolName = name.slice(5)
-        return hidden.has(toolName) || (bridged !== undefined && !bridged.has(toolName))
+        return hidden.has(toolName) || bridged !== undefined && !bridged.has(toolName)
+          || deferredHidden?.has(toolName) === true
       }
       // Plugins can contribute tool instructions outside the tool: namespace.
       // Local CLIs need only DS Bot context and prose for bridged tools.
@@ -3695,8 +3911,15 @@ export function install(rt) {
     flushPendingToolMasks()
     if (rt.isCacheAffinityRewritten?.(options) || !Array.isArray(options.tools)) return next()
     // A connector can be switched off after the Agent captured its tools.
-    const prefixes = rt.isBotSession(options.sessionId) ? connectorPrefixesFor(rt.selfOf(options.sessionId)) : []
-    const enabled = prefixes.some(Boolean) ? options.tools.filter(tool => !matchesConnectorPrefix(tool?.name, prefixes)) : options.tools
+    const botSession = rt.isBotSession(options.sessionId)
+    const prefixes = botSession ? connectorPrefixesFor(rt.selfOf(options.sessionId)) : []
+    const connectorOff = prefixes.some(Boolean)
+    const deferredHidden = botSession ? scoped.get(options.sessionId)?.deferredDenied : undefined
+    const hasDeferred = (deferredHidden?.size ?? 0) > 0
+    const enabled = connectorOff || hasDeferred
+      ? options.tools.filter(tool => !(connectorOff && matchesConnectorPrefix(tool?.name, prefixes))
+        && !(hasDeferred && deferredHidden.has(tool?.name)))
+      : options.tools
     let changed = enabled.length !== options.tools.length
     const tools = enabled.map((tool) => {
       if (tool === null || typeof tool !== 'object' || tool.parameters === null || typeof tool.parameters !== 'object') return tool
@@ -4597,6 +4820,84 @@ export function install(rt) {
     }))
   }
 
+  rt.teamTools.push(defineTool({
+    name: MCP_TOOLS_TOOL,
+    description: 'Load a large MCP tool server into this session’s tool list on demand. Call without server to list deferred servers; pass a server name to make its tools available from the next step.',
+    parameters: {
+      server: { type: 'string', description: 'Deferred MCP server name to load for this session; omit to list deferred servers' },
+    },
+    output,
+    async execute(args, exec) {
+      await rt.load()
+      flushPendingToolMasks()
+      const sessionId = exec.agent?.session?.id ?? exec.agent?.id
+      if (!rt.isBotSession(sessionId)) return `Only Bots on the team can use ${MCP_TOOLS_TOOL}.`
+      if (rt.isLocalAgentSession?.(sessionId) === true) return `${MCP_TOOLS_TOOL} is only for DSH model Bots; local CLI Bots keep their own tool set.`
+      const agent = exec.agent ?? scoped.get(sessionId)?.agent
+      if (agent === undefined) return `${MCP_TOOLS_TOOL} needs an active Agent in this Bot session.`
+      if (scoped.get(sessionId)?.agent !== agent || scoped.get(sessionId)?.tools !== true) {
+        hideBotUnusedTools(agent)
+        flushPendingToolMasks()
+      }
+      const held = scoped.get(sessionId)
+      if (held === undefined || held.agent !== agent) return `${MCP_TOOLS_TOOL} could not find this Bot session’s tool scope.`
+      const groups = deferredMcpGroups()
+      if (groups === undefined) return 'This host does not expose the MCP tool catalog, so deferred MCP tools cannot be loaded here.'
+      const requested = typeof args?.server === 'string' ? args.server.trim() : ''
+      if (requested === '') {
+        if (groups.size === 0) return 'No large MCP tool servers are deferred; all available tool servers are already in your tool list.'
+        const lines = [...groups.entries()]
+          .sort(([a], [b]) => a.localeCompare(b))
+          .map(([server, names]) => {
+            const state = held.deferredActive?.has(server) === true ? 'loaded' : 'deferred'
+            const sample = [...names].sort().slice(0, 5).map(name => parseMcpToolName(name)?.tool ?? name)
+            const more = names.size > sample.length ? `, +${names.size - sample.length} more` : ''
+            return `- ${server} (${names.size} tools: ${sample.join(', ')}${more}) [${state}]`
+          })
+        return `Deferred MCP tool servers (call ${MCP_TOOLS_TOOL} with {"server":"<name>"} to load one):\n${lines.join('\n')}`
+      }
+      if (held.deferredActive?.has(requested) === true) {
+        return `${requested} is already loaded in this session; its tools are available from the next step.`
+      }
+      const names = groups.get(requested)
+      if (names === undefined) {
+        const available = [...groups.keys()].sort()
+        return available.length === 0
+          ? `Unknown MCP server "${requested}". No large MCP tool servers are deferred in this session.`
+          : `Unknown deferred MCP server "${requested}". Available deferred servers: ${available.join(', ')}.`
+      }
+      ;(held.deferredActive ??= new Set()).add(requested)
+      try {
+        withToolMutation(sessionId, () => {
+          applyAgentMasks(agent, held, { isolateErrors: true })
+        })
+      } catch (error) {
+        held.deferredActive.delete(requested)
+        return `Loading MCP server ${requested} failed: ${error.message}`
+      }
+      const served = toolNamesOf(ctx, agent)
+      const visible = served === undefined ? undefined : [...names].filter(name => served.has(name))
+      let delta = ''
+      const codeMode = rt.codeModeFor?.(sessionId)
+      if (codeMode !== undefined && codeMode !== 'off' && typeof rt.codeModeDeltaFor === 'function') {
+        let schemas = toolSchemasByName(ctx, agent, [...names])
+        if (schemas !== undefined && served !== undefined) schemas = schemas.filter(schema => served.has(schema.name))
+        if (schemas === undefined) {
+          const all = toolSchemasOf(ctx, agent)
+          schemas = all?.filter(schema => names.has(schema.name) && (served === undefined || served.has(schema.name)))
+        }
+        if (schemas !== undefined && schemas.length > 0) delta = rt.codeModeDeltaFor(sessionId, schemas)
+      }
+      if (visible !== undefined && visible.length === 0) {
+        return `Enabled MCP server ${requested} for this session, but none of its ${names.size} tools are currently served: they may still be disabled by this Bot’s connector or plugin settings.`
+      }
+      const count = visible === undefined ? names.size : visible.length
+      const caveat = visible === undefined ? ' unless they are still disabled by connector or plugin settings' : ''
+      const loaded = `Enabled MCP server ${requested} for this session (${count} ${count === 1 ? 'tool' : 'tools'}). Its tools are available from the next step${caveat}.`
+      return delta === '' ? loaded : `${loaded}\n\n${delta}`
+    },
+  }))
+
   for (const name of ['use_pack', 'drop_pack']) {
     rt.teamTools.push(defineTool({
       name,
@@ -4615,7 +4916,11 @@ export function install(rt) {
     }))
   }
 
-  const hiddenToolsFor = id => new Set([...HIDDEN_TOOLS, ...hiddenSessionTools(id)])
+  const hiddenToolsFor = id => new Set([
+    ...HIDDEN_TOOLS,
+    ...hiddenSessionTools(id),
+    ...(scoped.get(id)?.deferredDenied ?? []),
+  ])
   const scopedToolsOf = (id) => {
     const held = scoped.get(id)
     if (held?.added === undefined || held.added.size === 0) return []
