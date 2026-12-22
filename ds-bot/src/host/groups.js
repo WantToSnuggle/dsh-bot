@@ -442,6 +442,13 @@ export function alignGroupSessionLines(sessionLines, kept) {
 
 export function install(rt) {
   const { ctx } = rt
+  // Cold room evidence reads share the history budget and stop with the plugin; aborting
+  // on dispose keeps a long JSONL read from continuing after the plugin unloads.
+  const coldEvidenceAbort = new AbortController()
+  const coldEvidenceSignal = () => AbortSignal.any([
+    AbortSignal.timeout(HISTORY_TIMEOUT_MS),
+    coldEvidenceAbort.signal,
+  ])
 
   const bookOf = roomId => `group-${roomId}`
   // A persistence predicate for one synchronous scan. `ledger.persistedSnapshot(book)` opens
@@ -1085,13 +1092,16 @@ export function install(rt) {
       entry = { timer: undefined, attempts: 0, inFlight: false, pendingReschedule: false }
       pendingRoomLedgerRetries.set(roomId, entry)
     }
-    if (resetBackoff) entry.attempts = 0
+    // A room blocked on cold evidence already runs its own exponential backoff; progress
+    // elsewhere must not reset it back to 200ms and turn recovery into a retry storm.
+    const resetAttempts = resetBackoff && !pendingColdRoomReconstructions.has(roomId)
+    if (resetAttempts) entry.attempts = 0
     if (entry.inFlight) {
       entry.pendingReschedule = true
       return
     }
     if (entry.timer !== undefined) {
-      if (!resetBackoff) return
+      if (!resetAttempts) return
       clearTimeout(entry.timer)
       entry.timer = undefined
     }
@@ -1807,8 +1817,9 @@ export function install(rt) {
     if (typeof persistence?.open === 'function' && typeof roomSid === 'string' && roomSid !== '') {
       let handle
       try {
-        handle = await persistence.open(roomSid, 'read', { signal: AbortSignal.timeout(2_000) })
-        const read = await handle.read(0, undefined, { signal: AbortSignal.timeout(2_000) })
+        const evidenceSignal = coldEvidenceSignal()
+        handle = await persistence.open(roomSid, 'read', { signal: evidenceSignal })
+        const read = await handle.read(0, undefined, { signal: evidenceSignal })
         const diskEvents = Array.isArray(read?.events) ? read.events : []
         return eventsHaveRoomNativeUserMessage(diskEvents, identity)
       } catch {
@@ -1819,7 +1830,7 @@ export function install(rt) {
     }
     if (typeof rt.readSessionEvidence === 'function' && typeof roomSid === 'string' && roomSid !== '') {
       try {
-        const evidence = await rt.readSessionEvidence(roomSid, AbortSignal.timeout(2_000), { preferPersisted: true })
+        const evidence = await rt.readSessionEvidence(roomSid, coldEvidenceSignal(), { preferPersisted: true })
         return evidence?.status === 'ok'
           && evidence.persisted === true
           && eventsHaveRoomNativeUserMessage(evidence.events, identity)
@@ -2082,8 +2093,9 @@ export function install(rt) {
     if (typeof persistence?.open === 'function' && typeof sessionId === 'string' && sessionId !== '') {
       let handle
       try {
-        handle = await persistence.open(sessionId, 'read', { signal: AbortSignal.timeout(2_000) })
-        const read = await handle.read(0, undefined, { signal: AbortSignal.timeout(2_000) })
+        const evidenceSignal = coldEvidenceSignal()
+        handle = await persistence.open(sessionId, 'read', { signal: evidenceSignal })
+        const read = await handle.read(0, undefined, { signal: evidenceSignal })
         const diskEvents = Array.isArray(read?.events) ? read.events : []
         const persistedSeqs = []
         const unpersistedSeqs = []
@@ -2102,7 +2114,7 @@ export function install(rt) {
     const hasPersistenceBackend = typeof ctx.get?.('sessionQuery')?.observeSession === 'function'
     if (typeof rt.readSessionEvidence === 'function' && typeof sessionId === 'string' && sessionId !== '') {
       try {
-        const evidence = await rt.readSessionEvidence(sessionId, AbortSignal.timeout(2_000), { preferPersisted: true })
+        const evidence = await rt.readSessionEvidence(sessionId, coldEvidenceSignal(), { preferPersisted: true })
         if (evidence?.status === 'ok' && evidence.persisted === true && Array.isArray(evidence.events)) {
           const persistedSeqs = []
           const unpersistedSeqs = []
@@ -2145,7 +2157,7 @@ export function install(rt) {
       }
     } else if (typeof rt.readSessionEvidence === 'function') {
       try {
-        const evidence = await rt.readSessionEvidence(sessionId, AbortSignal.timeout(2_000), { preferPersisted: true })
+        const evidence = await rt.readSessionEvidence(sessionId, coldEvidenceSignal(), { preferPersisted: true })
         if (evidence?.status === 'ok' && Array.isArray(evidence.events)) {
           entry = {
             status: 'ok',
@@ -8875,6 +8887,7 @@ export function install(rt) {
   // Rounds stop with the plugin.
   ctx.effect(() => () => {
     disposed = true
+    coldEvidenceAbort.abort()
     creatingGroupSessions.clear()
     presented.clear()
     explicitCallsByExchange.clear()
@@ -11884,7 +11897,7 @@ export function install(rt) {
     const failedColdCancelSeqs = new Set()
     if (needsColdBoundary) {
       try {
-        const evidence = await rt.readSessionEvidence(roomSid, AbortSignal.timeout(2_000), { preferPersisted: true })
+        const evidence = await rt.readSessionEvidence(roomSid, coldEvidenceSignal(), { preferPersisted: true })
         if (evidence?.status === 'ok' && Array.isArray(evidence.events)) {
           coldRoomEvents = evidence.events
         } else if (hadPendingColdReconstruction && evidence?.status === 'error') {
@@ -12474,6 +12487,7 @@ export function install(rt) {
       || typeof ctx.get?.('sessionQuery')?.observeSession === 'function'
     const ledgerSignature = () => roomLedgerScanSignature(room.id)
     let cachedColdRoomEvidence
+    let coldRoomEvidenceRead
     let scannedNativeEvents = false
     let minBlockedNativeOriginTime
     const noteBlockedNativeOrigin = (t) => {
@@ -12577,8 +12591,10 @@ export function install(rt) {
       } else if (typeof rt.readSessionEvidence === 'function') {
         const roomSid = rt.sessionOfRoom(room)
         if (typeof roomSid === 'string' && roomSid !== '') {
+          coldRoomEvidenceRead = { sid: roomSid }
           try {
-            const evidence = await rt.readSessionEvidence(roomSid, AbortSignal.timeout(2_000), { preferPersisted: true })
+            const evidence = await rt.readSessionEvidence(roomSid, coldEvidenceSignal(), { preferPersisted: true })
+            coldRoomEvidenceRead.evidence = evidence
             if (disposed || rt.deletingRooms?.has(room.id) || rt.roomOf(room.id) !== room || rt.readOnly?.() !== undefined) {
               pendingColdRoomReconstructions.delete(room.id)
               clearPendingRoomLedgerRetry(room.id)
@@ -12626,6 +12642,7 @@ export function install(rt) {
               pendingColdRoomReconstructions.add(room.id)
               schedulePendingRoomLedgerRetry(room.id)
               rt.warn?.('ds-bot: deferring cold room turn reconstruction for %s because room session evidence is not durably readable: %s', room.id, evidence?.error?.message ?? evidence?.status ?? 'unpersisted')
+              return 0
             } else if (evidence?.status === 'not_found') {
               scannedNativeEvents = true
               pendingColdRoomReconstructions.delete(room.id)
@@ -12639,6 +12656,7 @@ export function install(rt) {
             pendingColdRoomReconstructions.add(room.id)
             schedulePendingRoomLedgerRetry(room.id)
             rt.warn?.('ds-bot: deferring cold room turn reconstruction for %s because reading room session evidence failed: %s', room.id, error?.message ?? error)
+            return 0
           }
         }
       }
@@ -12732,7 +12750,9 @@ export function install(rt) {
     } else if (typeof rt.readSessionEvidence === 'function') {
       if (typeof currentRoomSid === 'string' && currentRoomSid !== '') {
         try {
-          const evidence = await rt.readSessionEvidence(currentRoomSid, AbortSignal.timeout(2_000), { preferPersisted: true })
+          const evidence = coldRoomEvidenceRead?.sid === currentRoomSid && 'evidence' in coldRoomEvidenceRead
+            ? coldRoomEvidenceRead.evidence
+            : await rt.readSessionEvidence(currentRoomSid, coldEvidenceSignal(), { preferPersisted: true })
           if (evidence?.status === 'ok' && Array.isArray(evidence.events)) {
             if (hasDurableSessionReader && evidence.persisted !== true) {
               rt.warn?.('ds-bot: deferring room ledger recovery for %s because room session evidence is not persisted', room.id)
@@ -12815,7 +12835,7 @@ export function install(rt) {
         continue
       }
       try {
-        const evidence = await rt.readSessionEvidence(srcSid, AbortSignal.timeout(2_000), { preferPersisted: true })
+        const evidence = await rt.readSessionEvidence(srcSid, coldEvidenceSignal(), { preferPersisted: true })
         if (disposed || rt.deletingRooms?.has(room.id) || rt.roomOf(room.id) === undefined || rt.readOnly?.() !== undefined) {
           clearPendingRoomLedgerRetry(room.id)
           return 0

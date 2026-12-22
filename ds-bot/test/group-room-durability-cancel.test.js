@@ -280,7 +280,7 @@ test('PR #3128 R34 P1-2b: cold unreadable or non-persisted room session blocks n
 
     const opened = await cold.rt.recoverPendingRoomLedgerDispatches(room.id)
     assert.equal(opened, 0, `${mode}: must not open Q while cold room evidence is unreadable/non-persisted`)
-    assert.ok(reads >= 2)
+    assert.equal(reads, 1, `${mode}: one cold recovery pass must read room evidence once`)
     assert.deepEqual(order, [], `${mode}: no premature delivery before cold read heals`)
 
     broken = false
