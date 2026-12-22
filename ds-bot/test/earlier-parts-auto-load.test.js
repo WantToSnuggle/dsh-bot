@@ -99,6 +99,7 @@ const sandbox = {
     throw new Error(`Unexpected require: ${id}`)
   },
   IntersectionObserver: FakeIO,
+  AbortController,
   getComputedStyle: () => ({ overflowY: 'visible' }),
   setTimeout,
   clearTimeout,
@@ -276,6 +277,36 @@ test('EarlierParts stops auto-loading on a non-advancing cursor without looping 
     btn.props.onClick()
     await tick()
     assert.equal(seen.length, countBeforeStuck + 2, 'manual click clears tried cursor and retries')
+  } finally {
+    inst.unmount()
+  }
+})
+
+test('EarlierParts lazy mode waits for an explicit load and aborts in-flight requests on unmount', async () => {
+  observers.length = 0
+  const calls = []
+  const actions = {
+    earlier: (_sid, cursor, _deliverables, signal) => {
+      calls.push({ cursor: cursor ?? null, signal })
+      return new Promise(() => {})
+    },
+  }
+  const inst = mountEarlier({ sessionId: 'b1-p2', roster: makeRoster('b1-p2'), actions, lazy: true })
+  try {
+    let tree = inst.render()
+    await tick()
+    assert.equal(calls.length, 0, 'lazy mount must not request earlier pages automatically')
+    const btn = all(tree, n => n.type === 'button' && n.props?.className === 'bt-soft')[0]
+    assert.ok(btn, 'lazy mount exposes a Load earlier button')
+    btn.props.onClick()
+    await tick()
+    tree = inst.render()
+    assert.equal(calls.length, 1, 'clicking Load earlier requests the first page')
+    assert.ok(calls[0].signal instanceof AbortSignal, 'earlier request receives an abort signal')
+    assert.equal(calls[0].signal.aborted, false)
+    inst.unmount()
+    assert.equal(calls[0].signal.aborted, true, 'unmount aborts an in-flight earlier request')
+    assert.equal(observers.filter(obs => !obs.disconnected).length, 0, 'lazy idle mount attaches no auto-load observer')
   } finally {
     inst.unmount()
   }

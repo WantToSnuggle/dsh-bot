@@ -7705,7 +7705,8 @@ export function install(rt) {
 
   async function partPage(parts, index, cursor, steps = false, options = {}) {
     const part = parts[index]
-    const signal = AbortSignal.timeout(HISTORY_TIMEOUT_MS)
+    const timeout = AbortSignal.timeout(HISTORY_TIMEOUT_MS)
+    const signal = options.signal ? AbortSignal.any([options.signal, timeout]) : timeout
     // An archived earlier part may have no live agent left; its stored events
     // still page fine, so resolve failure only drops the live-session cap.
     const agent = await (rt.resolveLiveAgent ?? rt.resolveAgent)(part.sessionId).catch(() => undefined)
@@ -7757,7 +7758,7 @@ export function install(rt) {
     return { items, cursor: more ? { part: index, beforeSeq: events[0].seq } : index > 0 ? { part: index - 1 } : null }
   }
 
-  async function earlierPage(sessionId, cursor, deliverables = false) {
+  async function earlierPage(sessionId, cursor, deliverables = false, signal) {
     const past = rt.pastOwners.get(sessionId)
     // A group's own Session is its own chain of parts like a Bot's own chat: its
     // current Session and every earlier `room.parts` page the same "Load earlier".
@@ -7772,7 +7773,7 @@ export function install(rt) {
       // Aside cards belong to the part that was current when they were asked, so
       // they ride along with that part's history instead of the team view.
       const btw = botId === undefined ? [] : (await rt.btwPartCards?.(botId, parts[index].sessionId)) ?? []
-      const page = await partPage(parts, index, nextCursor, false, { hasBtw: btw.length > 0, deliverables })
+      const page = await partPage(parts, index, nextCursor, false, { hasBtw: btw.length > 0, deliverables, signal })
       const hasContent = page.items.some(item => item.kind !== 'divider') || btw.length > 0
       const emptyWholePart = !hasContent && !Number.isInteger(nextCursor?.beforeSeq) && (page.cursor === null || page.cursor.part !== index)
       if (!emptyWholePart || page.cursor === null) return { ...page, btw, partIndex: index, startedAt: parts[at].startedAt }

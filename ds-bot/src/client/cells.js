@@ -1113,7 +1113,7 @@ function viewFromPrimed(sessionId, entries, partIndexFor) {
     if (startedAt === null && page.startedAt !== undefined && page.startedAt !== null) startedAt = page.startedAt
     cursor = page.cursor
   }
-  return { sessionId, pages, cursor, loading: false, failed: false, startedAt }
+  return { sessionId, pages, cursor, loading: false, started: true, failed: false, startedAt }
 }
 
 export const MAX_EARLIER_EMPTY_AUTO_PAGES = 8
@@ -1130,7 +1130,7 @@ function earlierCursorKey(cursor) {
 // The earlier parts of a Bot's own chat, above its current part as one conversation.
 // Pages load from the host as the user scrolls up; a thin line marks where each
 // part begins, the last one where the current part begins.
-export function EarlierParts({ sessionId, roster, actions, openFile, useUi, scrollRoot = null, renderUserAttachments, renderUserText, renderDeliverables, wrapBotReply }) {
+export function EarlierParts({ sessionId, roster, actions, openFile, useUi, scrollRoot = null, renderUserAttachments, renderUserText, renderDeliverables, wrapBotReply, lazy = false }) {
   const closedEarlier = earlierClosedKey(roster.byId[sessionId]?.parts, sessionId, roster.closedCards)
   const ownerId = roster.byId[sessionId]?.id ?? roster.roomsById[sessionId]?.id ?? null
   const partIndexFor = (cursor) => {
@@ -1142,11 +1142,16 @@ export function EarlierParts({ sessionId, roster, actions, openFile, useUi, scro
   if (initialPrimed.current === undefined) initialPrimed.current = peekEarlierPages(sessionId)
   const [view, setView] = useState(() => {
     const entries = initialPrimed.current
-    if (!entries) return { sessionId, pages: [], cursor: undefined, loading: true, failed: false, startedAt: null }
+    if (!entries) {
+      return lazy
+        ? { sessionId, pages: [], cursor: undefined, loading: false, started: false, failed: false, startedAt: null }
+        : { sessionId, pages: [], cursor: undefined, loading: true, started: true, failed: false, startedAt: null }
+    }
     return viewFromPrimed(sessionId, entries, partIndexFor)
   })
   const top = useRef(null)
   const busy = useRef(false)
+  const request = useRef(null)
   const generation = useRef(0)
   const restore = useRef(null)
   const autoScan = useRef({ empty: 0, tried: new Set() })
@@ -1165,6 +1170,13 @@ export function EarlierParts({ sessionId, roster, actions, openFile, useUi, scro
       setView(viewFromPrimed(sessionId, primed, partIndexFor))
     }
   }
+  const invalidate = () => {
+    generation.current += 1
+    const control = request.current
+    request.current = null
+    control?.abort()
+    busy.current = false
+  }
   const load = (cursor, { replace = false, silent = false, auto = false } = {}) => {
     if (busy.current) return
     const mine = generation.current
@@ -1173,9 +1185,12 @@ export function EarlierParts({ sessionId, roster, actions, openFile, useUi, scro
     const partIndex = partIndexFor(cursor)
     if (!auto) autoScan.current = { empty: 0, tried: new Set() }
     busy.current = true
-    if (!silent) setView(current => ({ ...current, loading: true, failed: false }))
-    actions.earlier(sessionId, cursor, typeof renderDeliverables === 'function').then((page) => {
-      if (mine !== generation.current) return
+    const control = typeof AbortController === 'function' ? new AbortController() : null
+    request.current = control
+    if (!silent) setView(current => ({ ...current, loading: true, started: true, failed: false }))
+    actions.earlier(sessionId, cursor, typeof renderDeliverables === 'function', control?.signal).then((page) => {
+      if (mine !== generation.current || control?.signal.aborted === true) return
+      if (request.current === control) request.current = null
       busy.current = false
       const hasVisible = (Array.isArray(page?.items) && page.items.some(item => item?.kind !== 'divider'))
         || (Array.isArray(page?.btw) && page.btw.length > 0)
@@ -1192,13 +1207,15 @@ export function EarlierParts({ sessionId, roster, actions, openFile, useUi, scro
         pages: mergeEarlierPage(replace ? [] : current.pages, page, partIndex),
         cursor: page.cursor,
         loading: false,
+        started: true,
         failed: false,
         startedAt: page.startedAt ?? (replace ? null : current.startedAt),
       }))
     }, () => {
-      if (mine !== generation.current) return
+      if (mine !== generation.current || control?.signal.aborted === true) return
+      if (request.current === control) request.current = null
       busy.current = false
-      setView(current => ({ ...current, sessionId, loading: false, failed: true }))
+      setView(current => ({ ...current, sessionId, loading: false, started: true, failed: true }))
     })
   }
   // #3091: a jump into the collapsed earlier parts steers this surface's own paging —
@@ -1230,23 +1247,27 @@ export function EarlierParts({ sessionId, roster, actions, openFile, useUi, scro
     if (consumedPrimeKeyRef.current === key) {
       consumedPrimeKeyRef.current = ''
       consumeEarlierPages(sessionId)
-      return () => { generation.current += 1 }
+      return () => invalidate()
     }
     const primed = !closedChangedSameSession ? peekEarlierPages(sessionId) : null
     if (primed) {
       consumeEarlierPages(sessionId)
       setView(viewFromPrimed(sessionId, primed, partIndexFor))
-      return () => { generation.current += 1 }
+      return () => invalidate()
     }
     if (sameOwner && hasPagesRef.current) {
       // Keep the previous segment's rendered history on screen until the new segment's
       // earlier page arrives, so same-Bot part rollovers never flash blank or show a loader.
       load(undefined, { replace: true, silent: true })
-      return () => { generation.current += 1 }
+      return () => invalidate()
     }
-    setView({ sessionId, pages: [], cursor: undefined, loading: true, failed: false, startedAt: null })
+    if (lazy) {
+      setView({ sessionId, pages: [], cursor: undefined, loading: false, started: false, failed: false, startedAt: null })
+      return () => invalidate()
+    }
+    setView({ sessionId, pages: [], cursor: undefined, loading: true, started: true, failed: false, startedAt: null })
     load(undefined)
-    return () => { generation.current += 1 }
+    return () => invalidate()
   }, [sessionId, closedEarlier])
   // Runs AFTER the [sessionId, closedEarlier] reset effect and gates on both
   // `view.sessionId === sessionId` and `!busy.current` so switching chats or silently
@@ -1259,6 +1280,10 @@ export function EarlierParts({ sessionId, roster, actions, openFile, useUi, scro
       jumpFor.current = jumpState
       jumpPages.current = 0
       jumpRetried.current = false
+    }
+    if (view.started === false) {
+      load(undefined)
+      return undefined
     }
     const step = earlierJumpStep(view, { messageId: jumpState.messageId, pages: jumpPages.current, retried: jumpRetried.current })
     if (step === 'page') {
@@ -1301,6 +1326,23 @@ export function EarlierParts({ sessionId, roster, actions, openFile, useUi, scro
     observer.observe(node)
     return () => observer.disconnect()
   }, [view.cursor, view.loading, view.failed, scrollRoot])
+  useEffect(() => {
+    if (!lazy || view.started !== false || view.loading || view.sessionId !== sessionId) return undefined
+    const node = top.current
+    const scroller = (node && scrollParent(node)) ?? scrollRoot
+    if (!scroller || typeof scroller.addEventListener !== 'function') return undefined
+    let lastTop = scroller.scrollTop
+    const onScroll = () => {
+      const nextTop = scroller.scrollTop
+      if (nextTop < lastTop && nextTop <= 24) {
+        scroller.removeEventListener('scroll', onScroll)
+        load(undefined)
+      }
+      lastTop = nextTop
+    }
+    scroller.addEventListener('scroll', onScroll, { passive: true })
+    return () => scroller.removeEventListener('scroll', onScroll)
+  }, [lazy, view.started, view.loading, view.sessionId, sessionId, scrollRoot])
   const removeBtw = useCallback(cardId => setView(current => ({
     ...current,
     pages: current.pages.map(page => ({ ...page, btw: page.btw.filter(card => card?.id !== cardId) })),
@@ -1310,7 +1352,8 @@ export function EarlierParts({ sessionId, roster, actions, openFile, useUi, scro
     h('div', { ref: top, className: 'bt-earlier-top' },
       view.loading ? h(Shimmer, null, t('Loading earlier messages…'))
         : view.failed ? h('button', { type: 'button', className: 'bt-soft', onClick: () => load(view.cursor) }, t('Couldn’t load earlier messages · Retry'))
-          : view.cursor ? h('button', { type: 'button', className: 'bt-soft', onClick: () => load(view.cursor) }, t('Load earlier')) : null),
+          : view.cursor ? h('button', { type: 'button', className: 'bt-soft', onClick: () => load(view.cursor) }, t('Load earlier'))
+            : view.started === false ? h('button', { type: 'button', className: 'bt-soft', onClick: () => load(undefined) }, t('Load earlier')) : null),
     h(ChatRows, { items, sessionId, roster, actions, useUi, openFile, onBtwDelete: removeBtw, renderUserAttachments, renderUserText, renderDeliverables, wrapBotReply }),
     hasContent ? h(PartLine, { time: view.startedAt }) : null)
 }
@@ -1803,7 +1846,7 @@ export function TriggerCell({ node, sessionId, openFile, useRoster, useSessions,
   function triggerBody() {
     if (source.kind === 'bot') {
       // A part opens with its handoff package, so the earlier parts go right above it.
-      if (source.handoff === true) return h(EarlierParts, { sessionId, roster, actions, openFile, useUi, renderUserAttachments: renderEarlierAttachments })
+      if (source.handoff === true) return h(EarlierParts, { sessionId, roster, actions, openFile, useUi, lazy: true, renderUserAttachments: renderEarlierAttachments })
       // Group turns belong to the group chat; the member's own chat stays one-to-one.
       // Background task handoff notices and computer handback notices are model-only context.
       if (source.role === 'kickoff' || source.role === 'room' || source.role === 'goal' || source.role === 'task-handoff' || source.role === 'handback') return null

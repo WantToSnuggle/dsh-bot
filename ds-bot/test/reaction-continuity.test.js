@@ -776,8 +776,12 @@ test('P1-3: plugin TriggerCell handoff mounts EarlierParts with useUi reactions,
   const quoted = []
   const bot = { id: 'b1', name: 'Chief', sessionId: 'b1-part2', parts: ['b1-part1'] }
   const roster = { bots: [bot], byId: { b1: bot, 'b1-part1': bot, 'b1-part2': bot }, roomsById: {}, exchangeTurns: {}, closedCards: {}, prefs: {} }
+  let earlierCalls = 0
   const actions = {
-    earlier: (sid, cursor) => host.earlierPage(sid, cursor),
+    earlier: (sid, cursor) => {
+      earlierCalls += 1
+      return host.earlierPage(sid, cursor)
+    },
     quote: (sid, text) => quoted.push([sid, text]),
     toggleReaction: (key, index, emoji, legacyKeys) => {
       uiState.reactions = toggleReaction(migrateReactionKeys(uiState.reactions, key, legacyKeys), key, index, emoji)
@@ -805,6 +809,17 @@ test('P1-3: plugin TriggerCell handoff mounts EarlierParts with useUi reactions,
   await tick()
   await tick()
   tree = inst.render()
+  assert.equal(earlierCalls, 0, 'opening a handoff group chat must not auto-request earlier parts')
+  const loadEarlier = all(tree, n => n.type === 'button' && /Load earlier/.test(textOf(n)))[0]
+  assert.ok(loadEarlier, 'handoff group chat exposes a Load earlier control')
+  loadEarlier.props.onClick()
+  await tick()
+  await tick()
+  tree = inst.render()
+  await tick()
+  await tick()
+  tree = inst.render()
+  assert.equal(earlierCalls, 1, 'clicking Load earlier fetches earlier history on demand')
 
   const text = textOf(tree)
   assert.match(text, /Checked both attachments\./)

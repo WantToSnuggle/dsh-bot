@@ -1187,9 +1187,15 @@ export function install(rt) {
           const read = await rt.fileText(body.file, undefined, rt.roomFileTextMask())
           return read === undefined ? fail('This file cannot be read here', 'bot/unavailable') : ok(read)
         }
-        case 'earlier':
+        case 'earlier': {
           await rt.load()
-          return ok(await rt.earlierPage(String(body.sessionId ?? ''), body.cursor ?? undefined, body.deliverables === true))
+          try {
+            return ok(await rt.earlierPage(String(body.sessionId ?? ''), body.cursor ?? undefined, body.deliverables === true, signal))
+          } catch (error) {
+            if (signal?.aborted) return fail('Reading session history was cancelled', 'bot/unavailable')
+            throw error
+          }
+        }
         case 'session-trace':
         case 'session-subagents': {
           const deadline = AbortSignal.timeout(30_000)

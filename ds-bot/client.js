@@ -41014,7 +41014,7 @@ function teamActions({ call: call2, after, partFor, roster, ui, live: live2, car
     roomProgress: (roomId) => call2("room-progress", { roomId }).catch(() => []),
     groupRows: (roomId, from, to, anchor) => call2("group-rows", { roomId, from, ...to === void 0 ? {} : { to }, ...anchor === void 0 ? {} : { anchor } }).catch(() => null),
     groupRelayReplies: (sessionId, preview) => call2("group-relay-replies", { sessionId, preview }).catch(() => null),
-    earlier: (sessionId, cursor, deliverables = false) => call2("earlier", { sessionId, cursor: cursor ?? null, ...deliverables ? { deliverables: true } : {} }),
+    earlier: (sessionId, cursor, deliverables = false, signal) => call2("earlier", { sessionId, cursor: cursor ?? null, ...deliverables ? { deliverables: true } : {} }, signal),
     // Hours come back in this browser's time zone, so days start at local midnight.
     usage: () => call2("usage", { timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone }),
     // The details panel's status line: turns, speed, cache hits and context for one Bot.
@@ -82491,7 +82491,7 @@ function viewFromPrimed(sessionId, entries3, partIndexFor) {
     if (startedAt === null && page.startedAt !== void 0 && page.startedAt !== null) startedAt = page.startedAt;
     cursor = page.cursor;
   }
-  return { sessionId, pages, cursor, loading: false, failed: false, startedAt };
+  return { sessionId, pages, cursor, loading: false, started: true, failed: false, startedAt };
 }
 var MAX_EARLIER_EMPTY_AUTO_PAGES = 8;
 function earlierCursorKey(cursor) {
@@ -82506,7 +82506,7 @@ function earlierCursorKey(cursor) {
     return null;
   }
 }
-function EarlierParts({ sessionId, roster, actions, openFile, useUi, scrollRoot = null, renderUserAttachments, renderUserText, renderDeliverables, wrapBotReply }) {
+function EarlierParts({ sessionId, roster, actions, openFile, useUi, scrollRoot = null, renderUserAttachments, renderUserText, renderDeliverables, wrapBotReply, lazy = false }) {
   const closedEarlier = earlierClosedKey(roster.byId[sessionId]?.parts, sessionId, roster.closedCards);
   const ownerId = roster.byId[sessionId]?.id ?? roster.roomsById[sessionId]?.id ?? null;
   const partIndexFor = (cursor) => {
@@ -82518,11 +82518,14 @@ function EarlierParts({ sessionId, roster, actions, openFile, useUi, scrollRoot 
   if (initialPrimed.current === void 0) initialPrimed.current = peekEarlierPages(sessionId);
   const [view, setView] = (0, import_react65.useState)(() => {
     const entries3 = initialPrimed.current;
-    if (!entries3) return { sessionId, pages: [], cursor: void 0, loading: true, failed: false, startedAt: null };
+    if (!entries3) {
+      return lazy ? { sessionId, pages: [], cursor: void 0, loading: false, started: false, failed: false, startedAt: null } : { sessionId, pages: [], cursor: void 0, loading: true, started: true, failed: false, startedAt: null };
+    }
     return viewFromPrimed(sessionId, entries3, partIndexFor);
   });
   const top = (0, import_react65.useRef)(null);
   const busy = (0, import_react65.useRef)(false);
+  const request2 = (0, import_react65.useRef)(null);
   const generation = (0, import_react65.useRef)(0);
   const restore = (0, import_react65.useRef)(null);
   const autoScan = (0, import_react65.useRef)({ empty: 0, tried: /* @__PURE__ */ new Set() });
@@ -82539,15 +82542,25 @@ function EarlierParts({ sessionId, roster, actions, openFile, useUi, scrollRoot 
       setView(viewFromPrimed(sessionId, primed, partIndexFor));
     }
   }
+  const invalidate = () => {
+    generation.current += 1;
+    const control = request2.current;
+    request2.current = null;
+    control?.abort();
+    busy.current = false;
+  };
   const load = (cursor, { replace = false, silent = false, auto = false } = {}) => {
     if (busy.current) return;
     const mine = generation.current;
     const partIndex = partIndexFor(cursor);
     if (!auto) autoScan.current = { empty: 0, tried: /* @__PURE__ */ new Set() };
     busy.current = true;
-    if (!silent) setView((current2) => ({ ...current2, loading: true, failed: false }));
-    actions.earlier(sessionId, cursor, typeof renderDeliverables === "function").then((page) => {
-      if (mine !== generation.current) return;
+    const control = typeof AbortController === "function" ? new AbortController() : null;
+    request2.current = control;
+    if (!silent) setView((current2) => ({ ...current2, loading: true, started: true, failed: false }));
+    actions.earlier(sessionId, cursor, typeof renderDeliverables === "function", control?.signal).then((page) => {
+      if (mine !== generation.current || control?.signal.aborted === true) return;
+      if (request2.current === control) request2.current = null;
       busy.current = false;
       const hasVisible = Array.isArray(page?.items) && page.items.some((item) => item?.kind !== "divider") || Array.isArray(page?.btw) && page.btw.length > 0;
       if (auto) {
@@ -82561,13 +82574,15 @@ function EarlierParts({ sessionId, roster, actions, openFile, useUi, scrollRoot 
         pages: mergeEarlierPage(replace ? [] : current2.pages, page, partIndex),
         cursor: page.cursor,
         loading: false,
+        started: true,
         failed: false,
         startedAt: page.startedAt ?? (replace ? null : current2.startedAt)
       }));
     }, () => {
-      if (mine !== generation.current) return;
+      if (mine !== generation.current || control?.signal.aborted === true) return;
+      if (request2.current === control) request2.current = null;
       busy.current = false;
-      setView((current2) => ({ ...current2, sessionId, loading: false, failed: true }));
+      setView((current2) => ({ ...current2, sessionId, loading: false, started: true, failed: true }));
     });
   };
   const jumpState = useUi?.((state) => state?.jumpEarlier?.sessionId === sessionId && state?.jumpEarlier?.status === "loading" ? state.jumpEarlier : null) ?? null;
@@ -82595,29 +82610,25 @@ function EarlierParts({ sessionId, roster, actions, openFile, useUi, scrollRoot 
     if (consumedPrimeKeyRef.current === key) {
       consumedPrimeKeyRef.current = "";
       consumeEarlierPages(sessionId);
-      return () => {
-        generation.current += 1;
-      };
+      return () => invalidate();
     }
     const primed = !closedChangedSameSession ? peekEarlierPages(sessionId) : null;
     if (primed) {
       consumeEarlierPages(sessionId);
       setView(viewFromPrimed(sessionId, primed, partIndexFor));
-      return () => {
-        generation.current += 1;
-      };
+      return () => invalidate();
     }
     if (sameOwner && hasPagesRef.current) {
       load(void 0, { replace: true, silent: true });
-      return () => {
-        generation.current += 1;
-      };
+      return () => invalidate();
     }
-    setView({ sessionId, pages: [], cursor: void 0, loading: true, failed: false, startedAt: null });
+    if (lazy) {
+      setView({ sessionId, pages: [], cursor: void 0, loading: false, started: false, failed: false, startedAt: null });
+      return () => invalidate();
+    }
+    setView({ sessionId, pages: [], cursor: void 0, loading: true, started: true, failed: false, startedAt: null });
     load(void 0);
-    return () => {
-      generation.current += 1;
-    };
+    return () => invalidate();
   }, [sessionId, closedEarlier]);
   (0, import_react65.useEffect)(() => {
     if (jumpState === null || jumpDoneFor.current === jumpState) return void 0;
@@ -82626,6 +82637,10 @@ function EarlierParts({ sessionId, roster, actions, openFile, useUi, scrollRoot 
       jumpFor.current = jumpState;
       jumpPages.current = 0;
       jumpRetried.current = false;
+    }
+    if (view.started === false) {
+      load(void 0);
+      return void 0;
     }
     const step = earlierJumpStep(view, { messageId: jumpState.messageId, pages: jumpPages.current, retried: jumpRetried.current });
     if (step === "page") {
@@ -82665,6 +82680,23 @@ function EarlierParts({ sessionId, roster, actions, openFile, useUi, scrollRoot 
     observer2.observe(node);
     return () => observer2.disconnect();
   }, [view.cursor, view.loading, view.failed, scrollRoot]);
+  (0, import_react65.useEffect)(() => {
+    if (!lazy || view.started !== false || view.loading || view.sessionId !== sessionId) return void 0;
+    const node = top.current;
+    const scroller = (node && scrollParent(node)) ?? scrollRoot;
+    if (!scroller || typeof scroller.addEventListener !== "function") return void 0;
+    let lastTop = scroller.scrollTop;
+    const onScroll = () => {
+      const nextTop = scroller.scrollTop;
+      if (nextTop < lastTop && nextTop <= 24) {
+        scroller.removeEventListener("scroll", onScroll);
+        load(void 0);
+      }
+      lastTop = nextTop;
+    };
+    scroller.addEventListener("scroll", onScroll, { passive: true });
+    return () => scroller.removeEventListener("scroll", onScroll);
+  }, [lazy, view.started, view.loading, view.sessionId, sessionId, scrollRoot]);
   const removeBtw = (0, import_react65.useCallback)((cardId) => setView((current2) => ({
     ...current2,
     pages: current2.pages.map((page) => ({ ...page, btw: page.btw.filter((card) => card?.id !== cardId) }))
@@ -82676,7 +82708,7 @@ function EarlierParts({ sessionId, roster, actions, openFile, useUi, scrollRoot 
     (0, import_react65.createElement)(
       "div",
       { ref: top, className: "bt-earlier-top" },
-      view.loading ? (0, import_react65.createElement)(Shimmer, null, t("Loading earlier messages…")) : view.failed ? (0, import_react65.createElement)("button", { type: "button", className: "bt-soft", onClick: () => load(view.cursor) }, t("Couldn’t load earlier messages · Retry")) : view.cursor ? (0, import_react65.createElement)("button", { type: "button", className: "bt-soft", onClick: () => load(view.cursor) }, t("Load earlier")) : null
+      view.loading ? (0, import_react65.createElement)(Shimmer, null, t("Loading earlier messages…")) : view.failed ? (0, import_react65.createElement)("button", { type: "button", className: "bt-soft", onClick: () => load(view.cursor) }, t("Couldn’t load earlier messages · Retry")) : view.cursor ? (0, import_react65.createElement)("button", { type: "button", className: "bt-soft", onClick: () => load(view.cursor) }, t("Load earlier")) : view.started === false ? (0, import_react65.createElement)("button", { type: "button", className: "bt-soft", onClick: () => load(void 0) }, t("Load earlier")) : null
     ),
     (0, import_react65.createElement)(ChatRows, { items, sessionId, roster, actions, useUi, openFile, onBtwDelete: removeBtw, renderUserAttachments, renderUserText, renderDeliverables, wrapBotReply }),
     hasContent ? (0, import_react65.createElement)(PartLine, { time: view.startedAt }) : null
@@ -83095,7 +83127,7 @@ function TriggerCell({ node, sessionId, openFile, useRoster, useSessions, useTur
   return unreadOpening ? (0, import_react65.createElement)(import_react65.Fragment, null, (0, import_react65.createElement)("div", { className: "bt-open-new" }, (0, import_react65.createElement)(NewDivider), (0, import_react65.createElement)("div", { className: "bt-time-sep", role: "separator" }, unreadOpening)), body) : body ?? (0, import_react65.createElement)(CellEmpty);
   function triggerBody() {
     if (source.kind === "bot") {
-      if (source.handoff === true) return (0, import_react65.createElement)(EarlierParts, { sessionId, roster, actions, openFile, useUi, renderUserAttachments: renderEarlierAttachments });
+      if (source.handoff === true) return (0, import_react65.createElement)(EarlierParts, { sessionId, roster, actions, openFile, useUi, lazy: true, renderUserAttachments: renderEarlierAttachments });
       if (source.role === "kickoff" || source.role === "room" || source.role === "goal" || source.role === "task-handoff" || source.role === "handback") return null;
       if (source.role === "secret" || deferred) return null;
       if (source.role === "update") return (0, import_react65.createElement)(ProfileUpdateCell, { node });
