@@ -151,6 +151,94 @@ test('team-core pull serializes out-of-order replies, short-circuits unchanged l
   })
 })
 
+test('team-core background state pulls yield to foreground pulls and foreground pulls cancel stale background requests', async () => {
+  const storage = makeStorage()
+  const store = createTeamStore({ storage })
+  const calls = []
+  const responses = []
+  const abortError = () => Object.assign(new Error('aborted'), { name: 'AbortError' })
+  const payload = revision => ({
+    revision,
+    modelsKey: 'm1',
+    liveKey: `lk-${revision}`,
+    bots: [{ id: 'bot-a', sessionId: 'bot-a', parts: ['bot-a'] }],
+    rooms: [],
+    agents: [],
+    sections: [],
+  })
+  const call = async (endpoint, _payload, signal) => {
+    if (endpoint !== 'state') return {}
+    calls.push({ signal })
+    return await responses.shift()(signal)
+  }
+  const { pull } = createTeamPull({ call, store, storage })
+
+  const first = Promise.withResolvers()
+  responses.push(() => first.promise)
+  const foreground = pull()
+  await Promise.resolve()
+  assert.equal(calls.length, 1)
+  // A poll tick while a foreground pull is in flight must not send a second request.
+  assert.equal(await pull({ background: true }), undefined)
+  assert.equal(calls.length, 1)
+  first.resolve(payload(1))
+  assert.equal(await foreground, true)
+  assert.equal(store.roster.getSnapshot().revision, 1)
+
+  // An in-flight background poll is aborted when an action starts its own pull.
+  responses.push(signal => new Promise((_resolve, reject) => {
+    if (signal?.aborted) reject(abortError())
+    else signal?.addEventListener('abort', () => reject(abortError()), { once: true })
+  }))
+  const second = Promise.withResolvers()
+  responses.push(() => second.promise)
+  const pollController = new AbortController()
+  const background = pull({ background: true, signal: pollController.signal })
+  await Promise.resolve()
+  assert.equal(calls.length, 2)
+  assert.equal(calls[1].signal.aborted, false)
+  const nextForeground = pull()
+  assert.equal(calls[1].signal.aborted, true, 'foreground pull aborts the background poll request')
+  second.resolve(payload(2))
+  assert.equal(await nextForeground, true)
+  assert.equal(await background, undefined)
+  assert.equal(store.roster.getSnapshot().revision, 2)
+})
+
+test('team-core state pull drops a response after its abort signal fires', async () => {
+  const storage = makeStorage()
+  const store = createTeamStore({ storage })
+  const response = Promise.withResolvers()
+  let seenSignal
+  const { pull } = createTeamPull({
+    call: async (endpoint, _payload, signal) => {
+      if (endpoint !== 'state') return {}
+      seenSignal = signal
+      return await response.promise
+    },
+    store,
+    storage,
+  })
+  const controller = new AbortController()
+  const before = store.roster.getSnapshot()
+  const pending = pull({ background: true, signal: controller.signal })
+  await Promise.resolve()
+  assert.equal(seenSignal?.aborted, false)
+  controller.abort()
+  assert.equal(seenSignal.aborted, true)
+  response.resolve({
+    revision: 1,
+    modelsKey: 'm1',
+    liveKey: 'lk-1',
+    bots: [{ id: 'bot-a', sessionId: 'bot-a', parts: ['bot-a'] }],
+    rooms: [],
+    agents: [],
+    sections: [],
+  })
+  assert.equal(await pending, undefined)
+  assert.equal(store.roster.getSnapshot(), before)
+})
+
 test('team-core pull propagates cloudAuth sign-in and sign-out across unchanged-revision live pulls', async () => {
   const storage = makeStorage()
   const store = createTeamStore({ storage })

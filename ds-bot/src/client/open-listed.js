@@ -7,9 +7,10 @@
 // conversation forever: the roster already knows its Bot lost it, or the wait runs past
 // `waitMs`. `fail` gets the target, so the caller can offer a way out of it.
 
-// Long enough for a Session the Host just made to reach the shell's list (a refresh or
-// two), short enough that a Session gone from the library does not read as still opening.
-export const OPENING_FAIL_MS = 10_000
+// Long enough for a Session the Host just made to reach the shell's list, including a
+// cold start where the first state and inventory requests can take 15–17 s, and short
+// enough that a Session gone from the library does not read as still opening.
+export const OPENING_FAIL_MS = 25_000
 
 export function listedOpener({ list, open, refresh, current, begin, done, fail, gone, waitMs = OPENING_FAIL_MS, schedule = setTimeout, clear = clearTimeout }) {
   let drop = () => {}

@@ -18,8 +18,8 @@ const store = (ids = []) => {
 
 const mainViewOf = list => Object.values(list.getSnapshot().byId).find(row => (row?.retainedBy?.mainView ?? 0) > 0)?.id
 
-// Every wait gets a timer the test runs itself, so a wait that would fire after ten
-// seconds never holds the test process open.
+// Every wait gets a timer the test runs itself, so a wait that would fire after its
+// deadline never holds the test process open.
 const rig = (list, { gone } = {}) => {
   const opened = []
   const began = []
@@ -119,7 +119,7 @@ test('a Session that never arrives ends as a failure instead of covering forever
   const list = store()
   const { show, opened, failed, failReasons, finished, lastTimer } = rig(list)
   show('bot-2')
-  assert.equal(OPENING_FAIL_MS, 10_000)
+  assert.equal(OPENING_FAIL_MS, 25_000)
   assert.equal(lastTimer().ms, OPENING_FAIL_MS)
   lastTimer().fn()
   assert.deepEqual(failed, ['bot-2'])

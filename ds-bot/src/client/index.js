@@ -110,7 +110,7 @@ import { OPENING_CSS, bindOpeningWait } from './opening.js'
 import { noticeApprovals } from './approval-notices.js'
 import { listedOpener } from './open-listed.js'
 import { installTitle } from './branding.js'
-import { pollDelay } from './polling.js'
+import { createStatePoll } from './polling.js'
 import { installMotionRest } from './motion-rest.js'
 import { agentSessionToReuse, singleFlight } from './agent-new.js'
 import { TextSelectionAction, ANNOTATION_CSS } from './text-annotation.js'
@@ -235,45 +235,38 @@ export function apply(ctx) {
   })
 
   ctx.effect(() => {
-    let stopped = false
-    let running = false
-    let timer
     let misses = 0
-    // While the host keeps answering that nothing changed, asking every 1.5 s only makes
-    // the renderer serialise requests and compare answers (#1462). The wait stretches to
-    // POLL_MAX_MS and snaps back on the first change, a wake, or any action's own pull.
-    let unchanged = 0
-    const loop = async () => {
-      clearTimeout(timer)
-      if (running || stopped) return
-      running = true
-      try {
-        unchanged = await pull() ? 0 : unchanged + 1
+    const poll = createStatePoll({
+      pull,
+      hidden: () => document.hidden,
+      list: ctx.sessions.list,
+      shown: () => mainViewSessionOf(ctx.sessions.list.getSnapshot())?.id,
+      onResult: () => {
         misses = 0
         // A late-arriving API clears the failure the misses reported.
         ui.set(state => (state.bootFailed ? { ...state, bootFailed: false } : state))
-      } catch (error) {
-        if (!stopped) {
-          if (sessionQueues.getSnapshot() !== undefined) {
-            sessionQueues.set(undefined)
-            resetPull()
-          }
-          console.warn('[ds-bot] state', error)
-          // Only a missing Bot API counts toward a failed start: while the
-          // host plugin stays unmounted the route answers 404. A network miss
-          // is the host reconnecting, not a start-up failure (#516).
-          if (error?.code === 'HTTP_404') {
-            misses += 1
-            if (misses >= 10 && !roster.getSnapshot().ready) ui.set(state => (state.bootFailed ? state : { ...state, bootFailed: true }))
-          }
+      },
+      onError: (error) => {
+        if (sessionQueues.getSnapshot() !== undefined) {
+          sessionQueues.set(undefined)
+          resetPull()
         }
-      } finally { running = false }
-      if (!stopped) timer = setTimeout(loop, pollDelay(document.hidden ? 10000 : 1500, unchanged))
+        console.warn('[ds-bot] state', error)
+        // Only a missing Bot API counts toward a failed start: while the
+        // host plugin stays unmounted the route answers 404. A network miss
+        // is the host reconnecting, not a start-up failure (#516).
+        if (error?.code === 'HTTP_404') {
+          misses += 1
+          if (misses >= 10 && !roster.getSnapshot().ready) ui.set(state => (state.bootFailed ? state : { ...state, bootFailed: true }))
+        }
+      },
+    })
+    document.addEventListener('visibilitychange', poll.wake)
+    poll.start()
+    return () => {
+      document.removeEventListener('visibilitychange', poll.wake)
+      poll.stop()
     }
-    const wake = () => { if (!document.hidden) { unchanged = 0; void loop() } }
-    document.addEventListener('visibilitychange', wake)
-    void loop()
-    return () => { stopped = true; clearTimeout(timer); document.removeEventListener('visibilitychange', wake) }
   }, 'ds-bot: roster poll')
 
   // Plugin, DSH, and DS Bot app update polling + actions live in team-core.

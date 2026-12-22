@@ -33853,73 +33853,111 @@ function createTeamPull({
   let avatarIncomplete = false;
   let liveKey;
   let appliedRosterLiveKey;
-  const pull = async () => {
+  let activeBackground = null;
+  let foreground = 0;
+  const pull = async (options) => {
+    const background = options?.background === true;
+    const signal = options?.signal;
+    if (background && (foreground > 0 || activeBackground !== null)) return void 0;
+    if (!background) activeBackground?.controller.abort();
     const order = ++pulls;
-    const known = roster.getSnapshot();
-    const since = avatarIncomplete ? -1 : known.revision;
-    const value = await call2("state", {
-      since,
-      models: known.modelsKey ?? "",
-      live: appliedRosterLiveKey,
-      locale: language(),
-      avatars: "ref"
-    });
-    if (order < applied) return false;
-    applied = order;
-    const prevLiveKey = appliedRosterLiveKey;
-    const liveSame = liveKey !== void 0 && value.liveKey !== void 0 && value.liveKey === liveKey;
-    if (value.liveKey !== void 0) liveKey = value.liveKey;
-    if (!liveSame) {
-      if (value.activity !== void 0 && !deepEqual(value.activity, activity.getSnapshot())) {
-        activity.set(value.activity);
+    const entry = background ? { controller: new AbortController() } : null;
+    let abortFromSignal = null;
+    if (entry) {
+      activeBackground = entry;
+      if (signal) {
+        abortFromSignal = () => entry.controller.abort();
+        if (signal.aborted) abortFromSignal();
+        else signal.addEventListener("abort", abortFromSignal, { once: true });
       }
-      if (value.work !== void 0 && !deepEqual(value.work, work.getSnapshot())) {
-        work.set(value.work);
-      }
-      if (value.computerLive !== void 0 && !deepEqual(value.computerLive, computer.getSnapshot())) {
-        computer.set(value.computerLive);
-      }
-      if (value.memoryNews !== void 0) store.noteMemoryNews(value.memoryNews);
-      onLiveValue?.(value);
+    } else {
+      foreground += 1;
     }
-    const current2 = roster.getSnapshot();
-    const liveChanged = value.liveKey !== void 0 && value.liveKey !== prevLiveKey;
-    const rosterLiveSame = appliedRosterLiveKey !== void 0 && value.liveKey !== void 0 && value.liveKey === appliedRosterLiveKey;
-    if (value.unchanged || !avatarIncomplete && value.revision === current2.revision && value.modelsKey === current2.modelsKey) {
-      if (!rosterLiveSame) {
-        const changed = diffLiveRosterFields(value, current2);
-        if (Object.keys(changed).length > 0 && current2.ready) roster.set({ ...current2, ...changed });
-        if (value.liveKey !== void 0 && current2.ready) appliedRosterLiveKey = value.liveKey;
+    const requestSignal = entry ? entry.controller.signal : signal;
+    const aborted = () => background ? void 0 : false;
+    try {
+      if (requestSignal?.aborted) return aborted();
+      const known = roster.getSnapshot();
+      const since = avatarIncomplete ? -1 : known.revision;
+      let value;
+      try {
+        value = await call2("state", {
+          since,
+          models: known.modelsKey ?? "",
+          live: appliedRosterLiveKey,
+          locale: language(),
+          avatars: "ref"
+        }, requestSignal);
+      } catch (error) {
+        if (requestSignal?.aborted) return aborted();
+        throw error;
       }
-      return liveChanged;
-    }
-    const { state: hydrated, incomplete } = await avatarRefs.hydrate(value);
-    if (order < applied) return false;
-    avatarIncomplete = incomplete;
-    const latest = roster.getSnapshot();
-    const sameState = hydrated.revision === latest.revision && hydrated.modelsKey === latest.modelsKey && latest.ready;
-    const avatarsChanged = sameState && ((hydrated.bots ?? []).some((bot) => bot?.avatar?.image !== latest.byId?.[bot.id]?.avatar?.image) || (hydrated.rooms ?? []).some((room2) => room2?.avatar?.image !== latest.roomsById?.[room2.id]?.avatar?.image));
-    if (sameState && !avatarsChanged) {
-      const latestRosterLiveSame = appliedRosterLiveKey !== void 0 && value.liveKey !== void 0 && value.liveKey === appliedRosterLiveKey;
-      if (!latestRosterLiveSame) {
-        const changed = diffLiveRosterFields(value, latest);
-        if (Object.keys(changed).length > 0) roster.set({ ...latest, ...changed });
-        if (value.liveKey !== void 0) appliedRosterLiveKey = value.liveKey;
+      if (requestSignal?.aborted) return aborted();
+      if (order < applied) return false;
+      applied = order;
+      const prevLiveKey = appliedRosterLiveKey;
+      const liveSame = liveKey !== void 0 && value.liveKey !== void 0 && value.liveKey === liveKey;
+      if (value.liveKey !== void 0) liveKey = value.liveKey;
+      if (!liveSame) {
+        if (value.activity !== void 0 && !deepEqual(value.activity, activity.getSnapshot())) {
+          activity.set(value.activity);
+        }
+        if (value.work !== void 0 && !deepEqual(value.work, work.getSnapshot())) {
+          work.set(value.work);
+        }
+        if (value.computerLive !== void 0 && !deepEqual(value.computerLive, computer.getSnapshot())) {
+          computer.set(value.computerLive);
+        }
+        if (value.memoryNews !== void 0) store.noteMemoryNews(value.memoryNews);
+        onLiveValue?.(value);
       }
-      return liveChanged;
+      const current2 = roster.getSnapshot();
+      const liveChanged = value.liveKey !== void 0 && value.liveKey !== prevLiveKey;
+      const rosterLiveSame = appliedRosterLiveKey !== void 0 && value.liveKey !== void 0 && value.liveKey === appliedRosterLiveKey;
+      if (value.unchanged || !avatarIncomplete && value.revision === current2.revision && value.modelsKey === current2.modelsKey) {
+        if (!rosterLiveSame) {
+          const changed = diffLiveRosterFields(value, current2);
+          if (Object.keys(changed).length > 0 && current2.ready) roster.set({ ...current2, ...changed });
+          if (value.liveKey !== void 0 && current2.ready) appliedRosterLiveKey = value.liveKey;
+        }
+        return liveChanged;
+      }
+      const { state: hydrated, incomplete } = await avatarRefs.hydrate(value);
+      if (requestSignal?.aborted) return aborted();
+      if (order < applied) return false;
+      avatarIncomplete = incomplete;
+      const latest = roster.getSnapshot();
+      const sameState = hydrated.revision === latest.revision && hydrated.modelsKey === latest.modelsKey && latest.ready;
+      const avatarsChanged = sameState && ((hydrated.bots ?? []).some((bot) => bot?.avatar?.image !== latest.byId?.[bot.id]?.avatar?.image) || (hydrated.rooms ?? []).some((room2) => room2?.avatar?.image !== latest.roomsById?.[room2.id]?.avatar?.image));
+      if (sameState && !avatarsChanged) {
+        const latestRosterLiveSame = appliedRosterLiveKey !== void 0 && value.liveKey !== void 0 && value.liveKey === appliedRosterLiveKey;
+        if (!latestRosterLiveSame) {
+          const changed = diffLiveRosterFields(value, latest);
+          if (Object.keys(changed).length > 0) roster.set({ ...latest, ...changed });
+          if (value.liveKey !== void 0) appliedRosterLiveKey = value.liveKey;
+        }
+        return liveChanged;
+      }
+      if (!store.hasSeenRecords()) {
+        store.leaveVisits([...hydrated.bots ?? [], ...hydrated.rooms ?? []].map((entry2) => entry2.id));
+      }
+      const sections = foldWrites ? foldWrites.reconcile(hydrated.sections, hydrated.revision) : hydrated.sections;
+      const indexed = indexRoster({ ...hydrated, sections }, latest.ready ? latest : null);
+      const removed = collectRemovedChatIds(latest, indexed);
+      if (removed.length > 0) onChatsRemoved?.(removed, latest, indexed);
+      roster.set(indexed);
+      if (value.liveKey !== void 0) appliedRosterLiveKey = value.liveKey;
+      persistPrefs(indexed.prefs, storage);
+      onHydrated?.(indexed, latest);
+      return true;
+    } finally {
+      if (entry) {
+        if (activeBackground === entry) activeBackground = null;
+        if (signal && abortFromSignal) signal.removeEventListener?.("abort", abortFromSignal);
+      } else {
+        foreground -= 1;
+      }
     }
-    if (!store.hasSeenRecords()) {
-      store.leaveVisits([...hydrated.bots ?? [], ...hydrated.rooms ?? []].map((entry) => entry.id));
-    }
-    const sections = foldWrites ? foldWrites.reconcile(hydrated.sections, hydrated.revision) : hydrated.sections;
-    const indexed = indexRoster({ ...hydrated, sections }, latest.ready ? latest : null);
-    const removed = collectRemovedChatIds(latest, indexed);
-    if (removed.length > 0) onChatsRemoved?.(removed, latest, indexed);
-    roster.set(indexed);
-    if (value.liveKey !== void 0) appliedRosterLiveKey = value.liveKey;
-    persistPrefs(indexed.prefs, storage);
-    onHydrated?.(indexed, latest);
-    return true;
   };
   const reset = () => {
     avatarRefs.clear();
@@ -40301,6 +40339,76 @@ var POLL_MAX_MS = 5e3;
 function pollDelay(base, unchanged) {
   const steps = Math.min(Math.max(unchanged, 0), 8);
   return Math.min(base * 2 ** steps, Math.max(base, POLL_MAX_MS));
+}
+function createStatePoll({
+  pull,
+  hidden = () => false,
+  list = null,
+  shown = null,
+  onResult = null,
+  onError = null,
+  schedule = setTimeout,
+  clear = clearTimeout
+} = {}) {
+  let stopped = false;
+  let running = false;
+  let timer3;
+  let unchanged = 0;
+  let active = null;
+  let offList = null;
+  let lastShown = shown ? shown() : void 0;
+  const abortActive = () => {
+    const control = active;
+    active = null;
+    if (control && !control.signal.aborted) control.abort();
+  };
+  const loop2 = async () => {
+    clear(timer3);
+    if (running || stopped) return;
+    running = true;
+    const control = typeof AbortController === "function" ? new AbortController() : null;
+    active = control;
+    try {
+      const changed = await pull({ background: true, signal: control?.signal });
+      if (!control?.signal.aborted && changed !== void 0) {
+        unchanged = changed ? 0 : unchanged + 1;
+        onResult?.(changed);
+      }
+    } catch (error) {
+      if (!stopped && !control?.signal.aborted) onError?.(error);
+    } finally {
+      if (active === control) active = null;
+      running = false;
+    }
+    if (!stopped) timer3 = schedule(loop2, pollDelay(hidden() ? 1e4 : 1500, unchanged));
+  };
+  const wake = () => {
+    if (hidden()) return;
+    unchanged = 0;
+    void loop2();
+  };
+  const onList = () => {
+    const next = shown();
+    if (next === lastShown) return;
+    lastShown = next;
+    abortActive();
+  };
+  const start = () => {
+    if (stopped || offList !== null || running) return;
+    lastShown = shown ? shown() : void 0;
+    offList = list?.subscribe?.(onList) ?? (() => {
+    });
+    void loop2();
+  };
+  const stop = () => {
+    if (stopped) return;
+    stopped = true;
+    abortActive();
+    clear(timer3);
+    offList?.();
+    offList = null;
+  };
+  return { start, wake, stop, abort: abortActive };
 }
 function needsIdleSample(computer, settings) {
   return Object.values(computer?.bots ?? {}).some((entry) => entry?.waitingFor === "user-idle") || Object.values(settings?.bots ?? {}).some((bot) => bot?.level === "foreground" || bot?.level === "full");
@@ -126491,7 +126599,7 @@ function noticeApprovals({ work, roster, shownSession, chatCovered = () => false
 }
 
 // src/client/open-listed.js
-var OPENING_FAIL_MS = 1e4;
+var OPENING_FAIL_MS = 25e3;
 function listedOpener({ list, open, refresh, current: current2, begin, done, fail: fail2, gone, waitMs = OPENING_FAIL_MS, schedule = setTimeout, clear = clearTimeout }) {
   let drop = () => {
   };
@@ -127234,48 +127342,33 @@ function apply(ctx) {
     }
   });
   ctx.effect(() => {
-    let stopped = false;
-    let running = false;
-    let timer3;
     let misses = 0;
-    let unchanged = 0;
-    const loop2 = async () => {
-      clearTimeout(timer3);
-      if (running || stopped) return;
-      running = true;
-      try {
-        unchanged = await pull() ? 0 : unchanged + 1;
+    const poll = createStatePoll({
+      pull,
+      hidden: () => document.hidden,
+      list: ctx.sessions.list,
+      shown: () => mainViewSessionOf(ctx.sessions.list.getSnapshot())?.id,
+      onResult: () => {
         misses = 0;
         ui.set((state) => state.bootFailed ? { ...state, bootFailed: false } : state);
-      } catch (error) {
-        if (!stopped) {
-          if (sessionQueues.getSnapshot() !== void 0) {
-            sessionQueues.set(void 0);
-            resetPull();
-          }
-          console.warn("[ds-bot] state", error);
-          if (error?.code === "HTTP_404") {
-            misses += 1;
-            if (misses >= 10 && !roster.getSnapshot().ready) ui.set((state) => state.bootFailed ? state : { ...state, bootFailed: true });
-          }
+      },
+      onError: (error) => {
+        if (sessionQueues.getSnapshot() !== void 0) {
+          sessionQueues.set(void 0);
+          resetPull();
         }
-      } finally {
-        running = false;
+        console.warn("[ds-bot] state", error);
+        if (error?.code === "HTTP_404") {
+          misses += 1;
+          if (misses >= 10 && !roster.getSnapshot().ready) ui.set((state) => state.bootFailed ? state : { ...state, bootFailed: true });
+        }
       }
-      if (!stopped) timer3 = setTimeout(loop2, pollDelay(document.hidden ? 1e4 : 1500, unchanged));
-    };
-    const wake = () => {
-      if (!document.hidden) {
-        unchanged = 0;
-        void loop2();
-      }
-    };
-    document.addEventListener("visibilitychange", wake);
-    void loop2();
+    });
+    document.addEventListener("visibilitychange", poll.wake);
+    poll.start();
     return () => {
-      stopped = true;
-      clearTimeout(timer3);
-      document.removeEventListener("visibilitychange", wake);
+      document.removeEventListener("visibilitychange", poll.wake);
+      poll.stop();
     };
   }, "ds-bot: roster poll");
   const updateCtrl = createUpdateController({
