@@ -1,6 +1,6 @@
 {
   "name": "ds-bot",
-  "version": "0.4.15",
+  "version": "0.4.15-rc.2",
   "description": "DS Bot: a team of long-lived Bots for DeepSeek Harness, with Main Bots, Bot-to-Bot messages and group chats",
   "keywords": [
     "dsh-plugin",
@@ -25,6 +25,7 @@
   "main": "plugin.js",
   "exports": {
     ".": "./plugin.js",
+    "./locale/*.json": "./locale/*.json",
     "./socket-tos-guard": "./src/host/socket-tos-guard.js",
     "./h2-idle-guard": "./src/host/h2-idle-guard.js",
     "./client": "./client.js",
@@ -57,6 +58,7 @@
     "web-fetch.js",
     "code-mode.js",
     "cordis.patch.yml",
+    "locale/",
     "assets/pwa/",
     "README.md",
     "LICENSE"
