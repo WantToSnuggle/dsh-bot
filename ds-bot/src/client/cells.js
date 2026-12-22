@@ -2,8 +2,9 @@ import { createElement as h, Fragment, useCallback, useEffect, useLayoutEffect, 
 import { createPortal } from 'react-dom'
 import { MarkdownText, writeClipboard } from './dsh-primitives.js'
 import { inkText } from './inks.js'
-import { linkMentions, normalizeFileLinks, mentionTarget, dayLabel, contentText, stripHeader, stripToolCallTags, isHiddenTurn, isRelayContext, relaysBefore, relayPart, commRunOf, toolName, toolArgs, reminderPrompts, isScheduleChangeText, elapsedLabel, clockLabel, messageClock } from './text.js'
+import { linkMentions, normalizeFileLinks, mentionTarget, dayLabel, contentText, stripHeader, stripToolCallTags, isHiddenTurn, isRelayContext, relaysBefore, relayPart, commRunFromIndex, commRunIndex, toolName, toolArgs, reminderPrompts, isScheduleChangeText, elapsedLabel, clockLabel, messageClock } from './text.js'
 import { messageAnchor, sessionEventMessageId } from './message-jump.js'
+import { estimateBubbleSize, rememberLazyText } from './lazy-render.js'
 import { SmileIcon, ReplyIcon, DotsIcon, CheckIcon, DownloadIcon, CopyIcon, EyeIcon, HideIcon } from './icons.js'
 import { detectSecrets, projectSecretsToSlice } from '../shared/secret-mask.js'
 import { ChangesCard } from './changes-card.js'
@@ -217,7 +218,14 @@ const Bubble = memo(function Bubble({ text, index, first = true, last = true, ro
   // freezing labels at mount time for callers that do not pass `lang`, while `sameBubble`
   // still invalidates memoization when `lang` changes.
   const labels = mdLabels()
-  const linked = useMemo(() => normalizeFileLinks(linkMentions(shown, roster.bots, selfId, mentionTime, shownMentionRefs)), [shown, roster.bots, selfId, mentionTime, shownMentionRefs])
+  const row = useRef(null)
+  const bubble = useRef(null)
+  const near = useNearViewport(row, { eager: live })
+  const lazy = !near
+  const linked = useMemo(
+    () => (lazy ? '' : normalizeFileLinks(linkMentions(shown, roster.bots, selfId, mentionTime, shownMentionRefs))),
+    [lazy, shown, roster.bots, selfId, mentionTime, shownMentionRefs],
+  )
   const openFile = useMemo(() => (typeof actions?.openFile === 'function'
     ? target => actions.openFile(typeof target === 'string'
       ? { path: target, sessionId, ...(selfId ? { botId: selfId } : {}) }
@@ -233,7 +241,7 @@ const Bubble = memo(function Bubble({ text, index, first = true, last = true, ro
     : undefined), [actions, sessionId])
   const mediaSessionId = imageSessionId ?? sessionId
   const body = useMemo(
-    () => (linked === '' ? null : h(MarkdownText, {
+    () => (lazy || linked === '' ? null : h(MarkdownText, {
       text: linked,
       streaming: live,
       labels,
@@ -245,18 +253,21 @@ const Bubble = memo(function Bubble({ text, index, first = true, last = true, ro
       ...(revealFolder ? { onRevealFolder: revealFolder } : {}),
       ...(openPreviewUrl ? { onOpenPreview: openPreviewUrl } : {}),
     })),
-    [linked, live, labels, mentions, mediaSessionId, selfId, openFile, revealFolder, openPreviewUrl],
+    [lazy, linked, live, labels, mentions, mediaSessionId, selfId, openFile, revealFolder, openPreviewUrl],
   )
-  const row = useRef(null)
+  const size = useMemo(() => (lazy ? estimateBubbleSize(shown, { folded }) : null), [lazy, shown, folded])
+  useLayoutEffect(() => {
+    rememberLazyText(bubble.current, text)
+  }, [text])
   // Touch has no hover: a tap on the bubble opens its tools, a tap elsewhere
   // closes them. Interactive targets keep their own meaning.
   const [toolsOpen, setToolsOpen] = useState(false)
   useDismiss(toolsOpen, () => setToolsOpen(false), [row])
   const tapTools = (event) => {
+    if (lazy) return
     if (!noHover() || event.target instanceof Element && event.target.closest('a,button,input,textarea,select,pre,code,[role=button],[role=link]')) return
     setToolsOpen(value => !value)
   }
-  const bubble = useRef(null)
   const area = foldArea(body, code, codeHead, actions)
   return h('div', {
     ref: row,
@@ -269,11 +280,20 @@ const Bubble = memo(function Bubble({ text, index, first = true, last = true, ro
   },
     h('div', { className: 'bt-msg-line' },
       lead,
-      h('div', { ref: bubble, className: 'bt-bubble', 'data-folded': folded || undefined, 'data-text-interaction-source': textInteractionSource ? '' : undefined },
-        control ? h('div', { className: 'bt-fold-body' }, area) : area,
-        control),
-      h(ReplyGuide, { box: bubble, active: !live && !folded }),
-      live ? null : h(MessageTools, { text: folded ? text : shown, name: roster.byId[selfId]?.name ?? t('Bot'), sessionId, react: key ? emoji => actions.toggleReaction(msgKey, index, emoji, legacyMsgKeys) : undefined, actions, open: toolsOpen })),
+      h('div', {
+        ref: bubble,
+        className: 'bt-bubble',
+        'data-folded': folded || undefined,
+        'data-bt-lazy': lazy ? '' : undefined,
+        'data-bt-rendered': near ? '' : undefined,
+        'aria-hidden': lazy ? 'true' : undefined,
+        'data-text-interaction-source': textInteractionSource ? '' : undefined,
+        style: lazy ? { height: size.height, width: size.width } : undefined,
+      },
+        near ? (control ? h('div', { className: 'bt-fold-body' }, area) : area) : null,
+        near ? control : null),
+      near ? h(ReplyGuide, { box: bubble, active: !live && !folded }) : null,
+      near && !live ? h(MessageTools, { text: folded ? text : shown, name: roster.byId[selfId]?.name ?? t('Bot'), sessionId, react: key ? emoji => actions.toggleReaction(msgKey, index, emoji, legacyMsgKeys) : undefined, actions, open: toolsOpen }) : null),
     picked.length ? h('div', { className: 'bt-reacts' }, picked.map(emoji => h('button', {
       key: emoji, type: 'button', className: 'bt-react', 'aria-label': t('Remove reaction {emoji}', { emoji }), onClick: () => actions.toggleReaction(msgKey, index, emoji, legacyMsgKeys),
     }, emoji))) : null)
@@ -762,6 +782,140 @@ const scrollParent = (node) => {
   return null
 }
 
+// Viewport-gated bubble rendering: a bubble outside the scroll root's viewport (plus
+// a margin) keeps its outer row but mounts its Markdown only once it comes near, and
+// stays mounted after that so scrolling back is instant and heights stay stable.
+
+const lazyScrollRoots = new WeakMap()
+const lazyObservers = new WeakMap()
+const lazyCheckQueue = new Set()
+let lazyCheckScheduled = false
+
+const lazyScrollRootOf = (node) => {
+  if (!node) return null
+  const cached = lazyScrollRoots.get(node)
+  if (cached !== undefined && cached.parent === node.parentElement) return cached.root
+  const root = scrollParent(node)
+  lazyScrollRoots.set(node, { root, parent: node.parentElement })
+  return root
+}
+
+const lazyIsLastMessageRow = (node, lastByFlow) => {
+  const anchor = node?.closest?.('[data-bt-message-session]')
+  if (!anchor) return false
+  const flow = anchor.closest('[data-bt-flow]')
+  if (!flow) return false
+  if (!lastByFlow.has(flow)) {
+    const rows = flow.querySelectorAll('[data-bt-message-session]')
+    lastByFlow.set(flow, rows.length > 0 ? rows[rows.length - 1] : null)
+  }
+  return lastByFlow.get(flow) === anchor
+}
+
+const lazyWithinMargin = (node, margin, rootRects) => {
+  if (typeof node?.getBoundingClientRect !== 'function') return true
+  const rect = node.getBoundingClientRect()
+  const root = lazyScrollRootOf(node)
+  if (root) {
+    let bounds = rootRects.get(root)
+    if (bounds === undefined) {
+      bounds = root.getBoundingClientRect()
+      rootRects.set(root, bounds)
+    }
+    return rect.bottom >= bounds.top - margin && rect.top <= bounds.bottom + margin
+  }
+  const height = typeof window !== 'undefined' ? window.innerHeight : 0
+  return rect.bottom >= -margin && rect.top <= height + margin
+}
+
+const lazyObserveNear = (node, margin, callback) => {
+  const root = lazyScrollRootOf(node)
+  const key = root ?? (typeof document !== 'undefined' ? document : null)
+  if (key === null) return () => {}
+  let entry = lazyObservers.get(key)
+  if (!entry) {
+    const callbacks = new Map()
+    const observer = new IntersectionObserver((entries) => {
+      for (const item of entries) {
+        if (!item.isIntersecting) continue
+        const notify = callbacks.get(item.target)
+        if (!notify) continue
+        callbacks.delete(item.target)
+        observer.unobserve(item.target)
+        notify()
+      }
+    }, { root, rootMargin: `${margin}px 0px`, threshold: 0 })
+    entry = { observer, callbacks }
+    lazyObservers.set(key, entry)
+  }
+  entry.callbacks.set(node, callback)
+  entry.observer.observe(node)
+  return () => {
+    if (entry.callbacks.get(node) !== callback) return
+    entry.callbacks.delete(node)
+    entry.observer.unobserve(node)
+    if (entry.callbacks.size === 0) {
+      entry.observer.disconnect()
+      lazyObservers.delete(key)
+    }
+  }
+}
+
+const lazyRunChecks = (tasks) => {
+  const lastByFlow = new Map()
+  const rootRects = new Map()
+  for (const task of tasks) task(lastByFlow, rootRects)
+}
+
+const scheduleLazyCheck = (task) => {
+  lazyCheckQueue.add(task)
+  if (lazyCheckScheduled) return
+  if (typeof requestAnimationFrame !== 'function') {
+    const tasks = [...lazyCheckQueue]
+    lazyCheckQueue.clear()
+    lazyRunChecks(tasks)
+    return
+  }
+  lazyCheckScheduled = true
+  requestAnimationFrame(() => {
+    lazyCheckScheduled = false
+    const tasks = [...lazyCheckQueue]
+    lazyCheckQueue.clear()
+    lazyRunChecks(tasks)
+  })
+}
+
+function useNearViewport(ref, { eager = false, margin = 800 } = {}) {
+  // Without a layout engine (JSDOM, hidden documents) there is no viewport to gate on;
+  // DS Bot Desktop keeps its own virtualizer, so it never measures lazy placeholders.
+  const [near, setNear] = useState(() => eager || typeof IntersectionObserver !== 'function'
+    || typeof document === 'undefined' || (document.documentElement?.clientHeight ?? 0) === 0
+    || document.documentElement?.dataset?.dsbDesktop !== undefined)
+  useLayoutEffect(() => {
+    if (near) return undefined
+    if (eager) { setNear(true); return undefined }
+    const node = ref.current
+    if (!node) return undefined
+    let cancelled = false
+    let unsubscribe = null
+    const task = (lastByFlow, rootRects) => {
+      if (cancelled) return
+      if (lazyIsLastMessageRow(node, lastByFlow) || lazyWithinMargin(node, margin, rootRects)) {
+        setNear(true)
+        return
+      }
+      unsubscribe = lazyObserveNear(node, margin, () => { if (!cancelled) setNear(true) })
+    }
+    scheduleLazyCheck(task)
+    return () => {
+      cancelled = true
+      lazyCheckQueue.delete(task)
+      unsubscribe?.()
+    }
+  }, [near, eager, margin])
+  return near
+}
+
 function MaskedUserInline({ text, spans, revealed: controlledRevealed = null, onToggle = null }) {
   const [localRevealed, setLocalRevealed] = useState(() => new Set())
   useEffect(() => {
@@ -809,6 +963,14 @@ function EarlierUser({ row, sessionId, roster, actions, renderUserAttachments, r
   const customRender = typeof renderUserText === 'function'
     ? renderUserText
     : (typeof actions?.renderUserText === 'function' ? actions.renderUserText : null)
+  const hasRich = typeof renderUserAttachments === 'function' && ((row.imageRefs?.length ?? 0) > 0 || (row.fileRefs?.length ?? 0) > 0)
+  const fileNames = !hasRich && Array.isArray(row.fileRefs) && row.fileRefs.length > 0
+    ? row.fileRefs.map(file => file.name).filter(Boolean).join(', ')
+    : ''
+  const rowRef = useRef(null)
+  const bubbleRef = useRef(null)
+  const near = useNearViewport(rowRef, { eager: hasRich || Boolean(row.images) || fileNames !== '' })
+  const lazy = !near
   const fullSecrets = useMemo(() => detectSecrets(fullText), [fullText])
   // Disable markdown code-fence folding whenever credentials are present or the own-window
   // user renderer handles the bubble, so folded fenced code can never bypass masking.
@@ -829,10 +991,11 @@ function EarlierUser({ row, sessionId, roster, actions, renderUserAttachments, r
     })
   }
   const secretSpans = useMemo(
-    () => (fullSecrets.length > 0 ? projectSecretsToSlice(fullText, shown, fullSecrets) : []),
-    [fullText, shown, fullSecrets],
+    () => (!lazy && fullSecrets.length > 0 ? projectSecretsToSlice(fullText, shown, fullSecrets) : []),
+    [lazy, fullText, shown, fullSecrets],
   )
-  const body = fullText && shown !== ''
+  const hasBody = Boolean(fullText && shown !== '')
+  const body = !lazy && hasBody
     ? (customRender !== null
       ? h('div', { className: 'bt-umasked', style: { whiteSpace: 'pre-wrap' } },
         customRender({
@@ -856,20 +1019,29 @@ function EarlierUser({ row, sessionId, roster, actions, renderUserAttachments, r
         } }, h(MarkdownText, { text: linkMentions(shown, roster.bots, undefined, row.time, shownMentionRefs), labels: mdLabels(), variant: 'compact' })))
     : null
   const area = foldArea(body, code, codeHead, actions)
-  const hasRich = typeof renderUserAttachments === 'function' && ((row.imageRefs?.length ?? 0) > 0 || (row.fileRefs?.length ?? 0) > 0)
   const attachments = hasRich ? renderUserAttachments(row) : null
-  const fileNames = !hasRich && Array.isArray(row.fileRefs) && row.fileRefs.length > 0
-    ? row.fileRefs.map(file => file.name).filter(Boolean).join(', ')
-    : ''
-  const showBubble = Boolean(body || code !== undefined || (!hasRich && (row.images || fileNames)))
+  const showBubble = Boolean(hasBody || code !== undefined || (!hasRich && (row.images || fileNames)))
+  const size = useMemo(() => (lazy ? estimateBubbleSize(shown, { folded }) : null), [lazy, shown, folded])
+  useLayoutEffect(() => {
+    rememberLazyText(bubbleRef.current, fullText)
+  }, [fullText])
   const hasMeta = row.via !== undefined || (showTime && Number.isFinite(row.time))
-  return h('div', { className: 'bt-urow', ...messageAnchor(row.sessionId ?? sessionId, row.turn, 'prompt', sessionEventMessageId(row.seq)) },
+  return h('div', { ref: rowRef, className: 'bt-urow', ...messageAnchor(row.sessionId ?? sessionId, row.turn, 'prompt', sessionEventMessageId(row.seq)) },
     attachments,
-    showBubble ? h('div', { className: 'bt-ububble', 'data-folded': folded || undefined, 'data-text-interaction-source': body || code !== undefined ? '' : undefined },
-      control ? h('div', { className: 'bt-fold-body' }, area) : area,
-      control,
-      !hasRich && row.images ? h('span', { className: 'bt-uimages', 'data-text-interaction-exclude': '' }, row.images === 1 ? t('1 image') : t('{count} images', { count: row.images })) : null,
-      fileNames ? h('span', { className: 'bt-uimages', 'data-text-interaction-exclude': '' }, fileNames) : null) : null,
+    showBubble ? h('div', {
+      ref: bubbleRef,
+      className: 'bt-ububble',
+      'data-folded': folded || undefined,
+      'data-bt-lazy': lazy ? '' : undefined,
+      'data-bt-rendered': near ? '' : undefined,
+      'aria-hidden': lazy ? 'true' : undefined,
+      'data-text-interaction-source': hasBody || code !== undefined ? '' : undefined,
+      style: lazy ? { height: size.height, width: size.width } : undefined,
+    },
+      near ? (control ? h('div', { className: 'bt-fold-body' }, area) : area) : null,
+      near ? control : null,
+      near && !hasRich && row.images ? h('span', { className: 'bt-uimages', 'data-text-interaction-exclude': '' }, row.images === 1 ? t('1 image') : t('{count} images', { count: row.images })) : null,
+      near && fileNames ? h('span', { className: 'bt-uimages', 'data-text-interaction-exclude': '' }, fileNames) : null) : null,
     hasMeta ? h('div', { className: 'bt-utime', title: Number.isFinite(row.time) ? clockLabel(row.time) : undefined },
       row.via !== undefined ? h(ViaTag, { via: row.via }) : null,
       Number.isFinite(row.time) ? messageClock(row.time) : null) : null)
@@ -1604,15 +1776,13 @@ export function TriggerCell({ node, sessionId, openFile, useRoster, useSessions,
   useLayoutEffect(() => {
     if (relayed) actions.noteTurnPeer(sessionId, turn, source.senderSessionId)
   }, [relayed, sessionId, turn, source.senderSessionId])
-  const order = useSessions((list) => {
-    const outline = list.projectionsBySession?.[sessionId]?.values?.turnOutline ?? list.byId[sessionId]?.projectionValues?.turnOutline
-    return Array.isArray(outline) ? outline.map(entry => entry.turn).join(',') : ''
-  })
-  const peers = useTurnClock((state) => {
-    if (!relayed) return ''
-    const turns = state[sessionId] ?? {}
-    return Object.keys(turns).filter(key => turns[key].peer !== undefined).map(key => `${key}:${turns[key].peer}`).join(',')
-  })
+  // Every trigger cell in one transcript asks for the same outline and turn peers:
+  // the string values stay primitive for the store's equality check, while the scans
+  // are cached by the outline array / turnClock snapshot so N cells scan once.
+  const order = useSessions((list) => outlineSummary(
+    list.projectionsBySession?.[sessionId]?.values?.turnOutline ?? list.byId?.[sessionId]?.projectionValues?.turnOutline,
+  ).order)
+  const peers = useTurnClock((state) => (relayed ? peersKeyOfTurns(state[sessionId]) : ''))
   // A conversation opened for the first time since it began starts under the
   // unread divider, with its opening time below it.
   const visit = useUi(state => state.visits?.[sessionId])
@@ -1685,12 +1855,7 @@ export function TriggerCell({ node, sessionId, openFile, useRoster, useSessions,
       if (source.role === 'retry' || source.retried === true) return h('div', { className: 'bt-event' }, t('Asked to make the tool call it wrote as text'))
       // The repair card's Retry: the user's message is not sent again, nor is the note to the Bot.
       if (source.role === 'continue') return h('div', { className: 'bt-event' }, t('Went on after the failed turn'))
-      const run = relayed ? commRunOf(
-        order.split(',').filter(Boolean).map(Number),
-        Object.fromEntries(peers.split(',').filter(Boolean).map(pair => [Number(pair.slice(0, pair.indexOf(':'))), pair.slice(pair.indexOf(':') + 1)])),
-        turn,
-        hiddenTurns,
-      ) : null
+      const run = relayed ? commRunFromIndex(commRunIndexOf(order, parsedPeers(peers), hiddenTurns), turn) : null
       if (run === 'folded') return null
       const sender = roster.byId[source.senderSessionId] ?? { id: source.senderSessionId, name: source.senderName ?? t('a Bot'), color: 'gray' }
       const count = run?.count ?? (isHiddenTurn(roster, sessionId, turn) ? 2 : 1)
@@ -1819,16 +1984,149 @@ function nextTurnStart(turns, turn) {
   }
   return lo < ordered.length ? ordered[lo][1] : undefined
 }
-// The first turn the transcript shows: the earliest rendered start, with only hidden
-// exchange turns before it. `firstTurns` lists the outline's first turns.
-export function openingTurn(turns, firstTurns, hiddenTurns) {
-  if (!turns || !firstTurns) return null
+// A transcript's turn outline is consumed by every TriggerCell and by the header. All
+// producers replace the outline array immutably (appendTurnOutline copies entries;
+// syncOutlineFromFacts builds a new array), but an in-place append still has to
+// invalidate the derived summary, so the length and last turn are checked; a replaced
+// outline is a new WeakMap key anyway.
+const outlineSummaryCache = new WeakMap()
+const EMPTY_OUTLINE_SUMMARY = Object.freeze({ order: '', length: 0, lastTurn: undefined })
+function outlineSummary(outline) {
+  if (!Array.isArray(outline)) return EMPTY_OUTLINE_SUMMARY
+  const length = outline.length
+  const cached = outlineSummaryCache.get(outline)
+  if (cached !== undefined && cached.length === length) {
+    if (length === 0) return cached
+    if (cached.lastTurn === outline[length - 1]?.turn) return cached
+  }
+  const raw = outline.map(entry => entry?.turn)
+  const summary = { order: raw.join(','), length, lastTurn: length === 0 ? undefined : raw[length - 1] }
+  outlineSummaryCache.set(outline, summary)
+  return summary
+}
+
+// A parsed order string, matching the old `order.split(',').filter(Boolean).map(Number)`.
+const relayOrderCache = new Map()
+function parsedRelayOrder(order) {
+  let turns = relayOrderCache.get(order)
+  if (turns !== undefined) return turns
+  turns = order === '' ? [] : order.split(',').filter(Boolean).map(Number)
+  if (relayOrderCache.size >= 64) relayOrderCache.clear()
+  relayOrderCache.set(order, turns)
+  return turns
+}
+
+// Hidden exchange turns (roster.exchangeTurns[sessionId]) are replaced when the roster
+// changes; key them by value so a recreated array with the same entries hits the
+// caches, and validate length/last in case an array is ever mutated in place.
+const hiddenTurnsKeyCache = new WeakMap()
+function hiddenTurnsKey(hiddenTurns) {
+  if (!Array.isArray(hiddenTurns) || hiddenTurns.length === 0) return ''
+  const length = hiddenTurns.length
+  const last = hiddenTurns[length - 1]
+  const cached = hiddenTurnsKeyCache.get(hiddenTurns)
+  if (cached !== undefined && cached.length === length && cached.last === last) return cached.key
+  const key = hiddenTurns.join(',')
+  hiddenTurnsKeyCache.set(hiddenTurns, { length, last, key })
+  return key
+}
+
+// turnClock snapshots replace state[sessionId] and its turn entries
+// (actions.noteTurnTime/noteTurnPeer spread), so a per-turns-object cache stays valid
+// until the next clock update. The lookup replaces the old per-cell Object.keys scan;
+// the selector still returns a primitive string.
+const turnPeersCache = new WeakMap()
+function peersKeyOfTurns(turns) {
+  if (!turns) return ''
+  const cached = turnPeersCache.get(turns)
+  if (cached !== undefined) return cached
+  const key = Object.keys(turns)
+    .filter(turn => turns[turn].peer !== undefined)
+    .map(turn => `${turn}:${turns[turn].peer}`)
+    .join(',')
+  turnPeersCache.set(turns, key)
+  return key
+}
+
+// The parsed peer map for that string, shared by every cell in the same snapshot.
+const parsedPeersCache = new Map()
+const EMPTY_PEERS = Object.freeze({})
+function parsedPeers(peers) {
+  if (peers === '') return EMPTY_PEERS
+  const cached = parsedPeersCache.get(peers)
+  if (cached !== undefined) return cached
+  const map = {}
+  for (const pair of peers.split(',').filter(Boolean)) {
+    const at = pair.indexOf(':')
+    map[Number(pair.slice(0, at))] = pair.slice(at + 1)
+  }
+  const frozen = Object.freeze(map)
+  if (parsedPeersCache.size >= 64) parsedPeersCache.clear()
+  parsedPeersCache.set(peers, frozen)
+  return frozen
+}
+
+// The relayed-cell run table depends on the order, the peers and the hidden turns;
+// every cell in the same transcript shares one table and reads its turn from it.
+const commRunIndexCache = new WeakMap()
+function commRunIndexOf(order, peers, hiddenTurns) {
+  let byOrder = commRunIndexCache.get(peers)
+  if (byOrder === undefined) { byOrder = new Map(); commRunIndexCache.set(peers, byOrder) }
+  let byHidden = byOrder.get(order)
+  if (byHidden === undefined) {
+    if (byOrder.size >= 8) byOrder.clear()
+    byHidden = new Map()
+    byOrder.set(order, byHidden)
+  }
+  const key = hiddenTurnsKey(hiddenTurns)
+  let index = byHidden.get(key)
+  if (index === undefined) {
+    if (byHidden.size >= 8) byHidden.clear()
+    index = commRunIndex(parsedRelayOrder(order), peers, hiddenTurns ?? [])
+    byHidden.set(key, index)
+  }
+  return index
+}
+
+const parsedFirstTurns = new Map()
+function parsedFirstTurnsOf(firstTurns) {
+  const cached = parsedFirstTurns.get(firstTurns)
+  if (cached !== undefined) return cached
+  const listed = firstTurns.split(',').map(Number)
+  const parsed = { listed, listedSet: new Set(listed) }
+  if (parsedFirstTurns.size >= 64) parsedFirstTurns.clear()
+  parsedFirstTurns.set(firstTurns, parsed)
+  return parsed
+}
+const openingTurnCache = new WeakMap()
+function computeOpeningTurn(turns, firstTurns, hiddenTurns) {
   const start = nextTurnStart(turns, -Infinity)
   if (start === undefined) return null
   const turn = Number(Object.keys(turns).filter(key => turns[key].first === start)[0])
-  const listed = firstTurns.split(',').map(Number)
+  const { listed, listedSet } = parsedFirstTurnsOf(firstTurns)
   const earlier = listed.filter(entry => entry < turn)
-  return listed.includes(turn) && earlier.every(entry => hiddenTurns?.includes(entry)) ? { turn, start } : null
+  return listedSet.has(turn) && earlier.every(entry => hiddenTurns?.includes(entry)) ? { turn, start } : null
+}
+// The first turn the transcript shows: the earliest rendered start, with only hidden
+// exchange turns before it. `firstTurns` lists the outline's first turns.
+// Cached per (turns snapshot, outline list, hidden turns): every TriggerCell in one
+// transcript asks with the same three inputs and only compares `first.turn` to its own.
+export function openingTurn(turns, firstTurns, hiddenTurns) {
+  if (!turns || !firstTurns) return null
+  let byOrder = openingTurnCache.get(turns)
+  if (byOrder === undefined) { byOrder = new Map(); openingTurnCache.set(turns, byOrder) }
+  let byHidden = byOrder.get(firstTurns)
+  if (byHidden === undefined) {
+    if (byOrder.size >= 8) byOrder.clear()
+    byHidden = new Map()
+    byOrder.set(firstTurns, byHidden)
+  }
+  const hiddenKey = hiddenTurnsKey(hiddenTurns)
+  if (byHidden.has(hiddenKey)) return byHidden.get(hiddenKey)
+  const result = computeOpeningTurn(turns, firstTurns, hiddenTurns)
+  if (byHidden.size >= 8) byHidden.clear()
+  byHidden.set(hiddenKey, result)
+  return result
 }
 // Began after the user last left the conversation and before this visit opened it.
 export const unseenSince = (visit, time) => typeof visit?.seen === 'number' && time > visit.seen && time <= visit.entered

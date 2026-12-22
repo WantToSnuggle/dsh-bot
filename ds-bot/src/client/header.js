@@ -66,6 +66,14 @@ export function ConnectionIslandPod({ status, onReconnect }) {
   })
 }
 
+const ANCHOR_ATTRS = ['data-bt-center', 'data-bt-flow', 'data-bt-scroll', 'data-bt-column']
+const ANCHOR_SELS = ANCHOR_ATTRS.map(attr => `[${attr}]`)
+const [SEL_CENTER, SEL_FLOW, SEL_SCROLL, SEL_COLUMN] = ANCHOR_SELS
+const STRUCTURAL_SELECTOR = `${ANCHOR_SELS},.bt-earlier`
+const SEL_COMPOSER = '[data-bt-composer]'
+const SEL_TO_BOTTOM = '[data-bt-to-bottom]'
+const ATTR_FOLLOW = 'data-bt-following-tail'
+
 function findCleanHistoryAnchor(scope, ownHost) {
   const hasForeignEarlier = (root) => {
     for (const node of root.querySelectorAll('.bt-earlier')) {
@@ -73,14 +81,14 @@ function findCleanHistoryAnchor(scope, ownHost) {
     }
     return false
   }
-  const flow = scope.querySelector('[data-bt-flow]')
+  const flow = scope.querySelector(SEL_FLOW)
   if (flow) {
     if (hasForeignEarlier(flow)) return null
     return flow.parentElement ? { parent: flow.parentElement, before: flow } : null
   }
-  const scroller = scope.querySelector('[data-bt-scroll]')
+  const scroller = scope.querySelector(SEL_SCROLL)
   if (!scroller) return null
-  const column = scroller.querySelector('[data-bt-column]') ?? scroller
+  const column = scroller.querySelector(SEL_COLUMN) ?? scroller
   if (hasForeignEarlier(column)) return null
   return { parent: column, before: column.firstChild }
 }
@@ -115,9 +123,35 @@ export function InlineCleanHistory({ sessionId, headRef, roster, actions, useUi,
         const head = headRef.current
         if (!head?.isConnected) return null
         syncHostAncestors(head)
-        return head.closest?.('[data-bt-center]') ?? null
+        return head.closest?.(SEL_CENTER) ?? null
       }
-      return document.querySelector('[data-bt-center]') ?? null
+      return document.querySelector(SEL_CENTER) ?? null
+    }
+    const root = document.body ?? document.documentElement
+    let observed = []
+    const bindObserver = (scope) => {
+      if (!observer) return
+      const next = scope?.isConnected && host.isConnected && scope.contains(host) ? [scope] : [root]
+      if (next[0] === scope) {
+        // Shallow childList on each ancestor up to root catches removal of scope.parentNode
+        // or higher route/panel wrappers without observing unrelated sibling subtrees.
+        for (let p = scope.parentNode; p?.nodeType === 1; p = p.parentNode) {
+          next.push(p)
+          if (p === root) break
+        }
+      }
+      if (next.length === observed.length && next.every((n, i) => n === observed[i])) return
+      observer.disconnect()
+      observed = next
+      observer.observe(next[0], { childList: true, subtree: true, attributes: true, attributeFilter: ANCHOR_ATTRS })
+      for (let i = 1; i < next.length; i += 1) observer.observe(next[i], { childList: true })
+    }
+    const hasStructural = (nodes, head) => {
+      for (const n of nodes) {
+        if (n.nodeType === 1 && !host.contains(n)
+          && ((head && n.contains(head)) || n.matches?.(STRUCTURAL_SELECTOR) || n.querySelector?.(STRUCTURAL_SELECTOR))) return true
+      }
+      return false
     }
     const sync = () => {
       scheduled = false
@@ -127,6 +161,7 @@ export function InlineCleanHistory({ sessionId, headRef, roster, actions, useUi,
       const target = scope ? findCleanHistoryAnchor(scope, host) : null
       if (!target) {
         if (host.isConnected) host.remove()
+        bindObserver(scope)
         setPortal(null)
         report(false)
         return
@@ -135,7 +170,8 @@ export function InlineCleanHistory({ sessionId, headRef, roster, actions, useUi,
       if (before !== host && (host.parentElement !== parent || host.nextSibling !== before)) {
         parent.insertBefore(host, before)
       }
-      const scroller = scope.querySelector('[data-bt-scroll]') ?? parent
+      bindObserver(scope)
+      const scroller = scope.querySelector(SEL_SCROLL) ?? parent
       setPortal(prev => (prev?.host === host && prev?.scroller === scroller ? prev : { host, scroller }))
       report(true)
     }
@@ -145,23 +181,22 @@ export function InlineCleanHistory({ sessionId, headRef, roster, actions, useUi,
       const id = typeof requestAnimationFrame === 'function' ? requestAnimationFrame(sync) : setTimeout(sync, 0)
       if (scheduled) frame = id
     }
-    const root = document.body ?? document.documentElement
     const observer = typeof MutationObserver === 'function' && root
       ? new MutationObserver((records) => {
         if (records.every(record => host.contains(record.target))) return
+        const head = headRef?.current ?? null
         const scope = host.isConnected ? scopeOf() : null
         if (scope && scope.contains(host)) {
-          const touchesScope = records.some(record => (
-            record.target === scope
-            || scope.contains(record.target)
-            || Boolean(record.target?.contains?.(scope))
+          const relevant = records.some(r => !host.contains(r.target) && (
+            r.type === 'attributes'
+            || ((r.target === scope || scope.contains(r.target))
+              && (r.target === host.parentElement || hasStructural(r.addedNodes, head) || hasStructural(r.removedNodes, head)))
           ))
-          if (!touchesScope) return
+          if (!relevant) return
         }
         schedule()
       })
       : null
-    observer?.observe(root, { childList: true, subtree: true, attributes: true, attributeFilter: ['data-bt-center', 'data-bt-flow', 'data-bt-scroll', 'data-bt-column'] })
     sync()
     return () => {
       active = false
@@ -564,12 +599,12 @@ export function HeaderPill({ sessionId, useRoster, useSessions, useSessionStatus
 export function pinWatch() {
   let button = null
   return (scroller) => {
-    const following = scroller.getAttribute?.('data-bt-following-tail')
+    const following = scroller.getAttribute?.(ATTR_FOLLOW)
     if (following === 'true') return false
     if (following === 'false') return true
     if (button?.isConnected && (scroller.contains(button) || scroller.parentElement?.contains(button))) return true
-    button = scroller.querySelector?.('[data-bt-to-bottom]')
-      ?? scroller.parentElement?.querySelector?.('[data-bt-to-bottom]')
+    button = scroller.querySelector?.(SEL_TO_BOTTOM)
+      ?? scroller.parentElement?.querySelector?.(SEL_TO_BOTTOM)
       ?? null
     return button !== null
   }
@@ -583,46 +618,87 @@ export function useTranscriptView(headRef) {
   useEffect(() => {
     let frame = 0
     let watched = null
+    let watchedCenter = null
+    let watchedComposer = null
+    let cachedInset = 0
+    let insetDirty = true
+    let lastInsetStyle = ''
+    let hadDivider = false
+    let lastUnpinned = null
     const unpinned = pinWatch()
-    const inComposer = (record) => {
-      const target = record.target
-      const el = target?.nodeType === 1 ? target : target?.parentElement
-      return typeof el?.closest === 'function' && el.closest('[data-bt-composer]') !== null
+    const STYLE_OPTS = { attributes: true, attributeFilter: ['style', 'class'] }
+    const insetSig = () => [watched, watchedCenter].map(el => (el?.style?.cssText ?? '').match(/--[^;]+/g)?.join(';') ?? '').join('|')
+    const syncComposer = () => {
+      const next = watched?.querySelector?.(SEL_COMPOSER) ?? watchedCenter?.querySelector?.(SEL_COMPOSER) ?? null
+      if (next === watchedComposer) return
+      if (watchedComposer) ro?.unobserve?.(watchedComposer)
+      if ((watchedComposer = next)) ro?.observe(next)
     }
+    const inComposer = ({ target: t }) => Boolean((t?.nodeType === 1 ? t : t?.parentElement)?.closest?.(SEL_COMPOSER))
     const observer = new MutationObserver((records) => {
-      if (records.length > 0 && records.every(inComposer)) return
+      if (records.length > 0 && records.every(inComposer)) {
+        if (watched?.isConnected && !watchedComposer?.isConnected) syncComposer()
+        return
+      }
+      if (!records.some(r => r.type === 'attributes') && watched?.isConnected && lastUnpinned === false
+        && !hadDivider && watched.getAttribute?.(ATTR_FOLLOW) === 'true' && !newDividerIn(watched)) return
       schedule()
     })
-    const ro = typeof ResizeObserver === 'function' ? new ResizeObserver(() => schedule()) : null
+    const onResize = () => { insetDirty = true; schedule() }
+    const styleObserver = new MutationObserver((records) => {
+      const nextStyle = insetSig()
+      if (!records.some(r => r.attributeName === 'class') && nextStyle === lastInsetStyle) return
+      lastInsetStyle = nextStyle
+      onResize()
+    })
+    const ro = typeof ResizeObserver === 'function' ? new ResizeObserver(onResize) : null
     const measure = () => {
       frame = 0
-      const scroller = watched?.isConnected ? watched : document.querySelector('[data-bt-scroll]')
+      const scroller = watched?.isConnected ? watched : document.querySelector(SEL_SCROLL)
       if (scroller !== watched) {
         observer.disconnect()
+        styleObserver.disconnect()
         ro?.disconnect()
         watched = scroller
+        watchedCenter = scroller?.closest?.(SEL_CENTER) ?? null
+        watchedComposer = null
+        insetDirty = true
+        hadDivider = false
+        lastUnpinned = null
+        lastInsetStyle = insetSig()
         if (scroller) {
-          observer.observe(scroller, { childList: true, subtree: true, attributes: true, attributeFilter: ['data-bt-following-tail'] })
+          observer.observe(scroller, { childList: true, subtree: true, attributes: true, attributeFilter: [ATTR_FOLLOW] })
+          styleObserver.observe(scroller, STYLE_OPTS)
+          if (watchedCenter && watchedCenter !== scroller) styleObserver.observe(watchedCenter, STYLE_OPTS)
           ro?.observe(scroller)
+          syncComposer()
         }
+      } else if (scroller && !watchedComposer?.isConnected) {
+        syncComposer()
       }
       if (!scroller) { setView(null); return }
       const box = scroller.getBoundingClientRect()
       const headNode = headRef?.current?.isConnected ? headRef.current : null
       const headerBottom = headNode?.getBoundingClientRect?.().bottom ?? box.top + 50
       const sep = newDividerIn(scroller)
+      hadDivider = sep !== null
       let divider = null
       if (sep) {
         const at = sep.getBoundingClientRect()
         divider = at.bottom <= headerBottom ? 'above' : at.top >= box.bottom ? 'below' : 'in-view'
       }
-      const composerInset = parseFloat(getComputedStyle(scroller).getPropertyValue('--bt-composer-inset')) || 0
+      if (insetDirty) {
+        cachedInset = parseFloat(getComputedStyle(scroller).getPropertyValue('--bt-composer-inset')) || 0
+        insetDirty = false
+      }
+      const nextUnpinned = unpinned(scroller)
+      lastUnpinned = nextUnpinned
       const next = {
-        unpinned: unpinned(scroller),
+        unpinned: nextUnpinned,
         divider,
         center: Math.round(box.left + box.width / 2),
         top: Math.round(headerBottom + 8),
-        bottom: Math.round(viewBottom() - box.bottom + composerInset + 8),
+        bottom: Math.round(viewBottom() - box.bottom + cachedInset + 8),
       }
       setView(prev => (prev && Object.keys(next).every(key => prev[key] === next[key]) ? prev : next))
     }
@@ -631,19 +707,21 @@ export function useTranscriptView(headRef) {
       if (watched?.isConnected && event.target !== watched) return
       schedule()
     }
-    document.addEventListener('scroll', onScroll, true)
-    window.addEventListener('resize', schedule)
-    window.visualViewport?.addEventListener('resize', schedule)
-    window.visualViewport?.addEventListener('scroll', schedule)
+    const vv = window.visualViewport
+    const listen = (op) => {
+      document[op]('scroll', onScroll, true)
+      window[op]('resize', onResize)
+      vv?.[op]('resize', onResize)
+      vv?.[op]('scroll', schedule)
+    }
+    listen('addEventListener')
     schedule()
     return () => {
       cancelAnimationFrame(frame)
       observer.disconnect()
+      styleObserver.disconnect()
       ro?.disconnect()
-      document.removeEventListener('scroll', onScroll, true)
-      window.removeEventListener('resize', schedule)
-      window.visualViewport?.removeEventListener('resize', schedule)
-      window.visualViewport?.removeEventListener('scroll', schedule)
+      listen('removeEventListener')
     }
   }, [])
   return view
@@ -675,7 +753,7 @@ function NewMessagePills({ sessionId, headRef, useSessions, useUi, useTurnClock 
   const showDown = unpinned && fresh > 0 && !release.dismissed
   const showUp = view?.divider === 'above' && !above.seen && !above.dismissed
   useEffect(() => {
-    const scroller = document.querySelector('[data-bt-scroll]')
+    const scroller = document.querySelector(SEL_SCROLL)
     if (!scroller) return undefined
     scroller.toggleAttribute('data-bt-news', showDown)
     return () => scroller.removeAttribute('data-bt-news')
@@ -690,14 +768,14 @@ function NewMessagePills({ sessionId, headRef, useSessions, useUi, useTurnClock 
       onClick: (event) => { event.stopPropagation(); onDismiss() },
     }, h(CloseIcon)))
   const toLatest = () => {
-    const scroller = document.querySelector('[data-bt-scroll]')
-    const scope = scroller?.closest?.('[data-bt-center]') ?? scroller?.parentElement ?? document
-    const back = scope?.querySelector?.('[data-bt-to-bottom]')
+    const scroller = document.querySelector(SEL_SCROLL)
+    const scope = scroller?.closest?.(SEL_CENTER) ?? scroller?.parentElement ?? document
+    const back = scope?.querySelector?.(SEL_TO_BOTTOM)
     if (back) back.click()
     else scroller?.scrollTo({ top: scroller.scrollHeight, behavior: 'smooth' })
   }
   const toDivider = () => {
-    const scroller = document.querySelector('[data-bt-scroll]')
+    const scroller = document.querySelector(SEL_SCROLL)
     if (scroller) newDividerIn(scroller)?.scrollIntoView({ block: 'center', behavior: 'smooth' })
   }
   return createPortal(h(Fragment, null,

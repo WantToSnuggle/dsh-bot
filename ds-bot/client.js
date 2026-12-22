@@ -28897,7 +28897,7 @@ function relaysBefore(contexts, steps, step) {
   }
   return (contexts ?? []).filter((data) => isRelayContext(data) && typeof data.time === "number" && data.time >= prev && data.time < step.time);
 }
-function commRunOf(order, peers, turn, hiddenTurns = []) {
+function commRunIndex(order, peers, hiddenTurns = []) {
   const turns2 = [];
   for (const entry of order) {
     const peer = peers[entry];
@@ -28905,19 +28905,34 @@ function commRunOf(order, peers, turn, hiddenTurns = []) {
     if (hidden && peer === void 0) continue;
     turns2.push({ turn: entry, peer, hidden });
   }
-  const at3 = turns2.findIndex((entry) => entry.turn === turn);
-  if (at3 === -1 || turns2[at3].peer === void 0) return null;
+  const at3 = /* @__PURE__ */ new Map();
+  for (let index = 0; index < turns2.length; index += 1) {
+    const turn = turns2[index].turn;
+    if (!at3.has(turn)) at3.set(turn, index);
+  }
+  const countFrom = [];
+  const peerIdsFrom = [];
+  for (let index = turns2.length - 1; index >= 0; index -= 1) {
+    const entry = turns2[index];
+    if (entry.peer === void 0) continue;
+    const next = entry.hidden && index + 1 < turns2.length && turns2[index + 1].peer !== void 0 ? index + 1 : -1;
+    countFrom[index] = (entry.hidden ? 2 : 1) + (next >= 0 ? countFrom[next] : 0);
+    const rest = next >= 0 ? peerIdsFrom[next] : [];
+    peerIdsFrom[index] = [entry.peer, ...rest.filter((id) => id !== entry.peer)];
+  }
+  return { turns: turns2, at: at3, countFrom, peerIdsFrom };
+}
+function commRunFromIndex(index, turn) {
+  const at3 = index.at.get(turn);
+  if (at3 === void 0) return null;
+  const turns2 = index.turns;
+  if (turns2[at3].peer === void 0) return null;
   const previous = turns2[at3 - 1];
   if (previous?.peer !== void 0 && previous.hidden) return "folded";
-  let count = 0;
-  const peerIds = [];
-  for (let index = at3; index < turns2.length; index += 1) {
-    const entry = turns2[index];
-    if (entry.peer === void 0 || index > at3 && !turns2[index - 1].hidden) break;
-    count += entry.hidden ? 2 : 1;
-    if (!peerIds.includes(entry.peer)) peerIds.push(entry.peer);
-  }
-  return { count, peerIds };
+  return { count: index.countFrom[at3], peerIds: index.peerIdsFrom[at3] };
+}
+function commRunOf(order, peers, turn, hiddenTurns = []) {
+  return commRunFromIndex(commRunIndex(order, peers, hiddenTurns), turn);
 }
 function turnOutlineOf(list, id) {
   return list.projectionsBySession?.[id]?.values?.turnOutline ?? list.byId[id]?.projectionValues?.turnOutline;
@@ -43381,8 +43396,50 @@ function writeSkinSurfaceVars(doc, read) {
   };
 }
 
+// src/client/lazy-render.js
+var LAZY_WIDE_CHAR = /[\u1100-\u115F\u2E80-\uA4CF\uAC00-\uD7A3\uF900-\uFAFF\uFE30-\uFE4F\uFF00-\uFF60\uFFE0-\uFFE6]/;
+var LAZY_LINE_UNITS = 78;
+var LAZY_LINE_HEIGHT = 24;
+var LAZY_BUBBLE_PADDING = 14;
+var LAZY_FOLD_CONTROL = 30;
+var lazyTexts = /* @__PURE__ */ new WeakMap();
+function rememberLazyText(node, text) {
+  if (node && typeof text === "string") lazyTexts.set(node, text);
+}
+function rowSearchText(row) {
+  const bubbles = row?.querySelectorAll?.(".bt-bubble, .bt-ububble");
+  if (!bubbles || bubbles.length === 0) return row?.textContent ?? "";
+  let text = "";
+  for (const bubble of bubbles) text += lazyTexts.get(bubble) ?? bubble.textContent ?? "";
+  return text;
+}
+function plainSearchText(text) {
+  return String(text ?? "").replace(/^[ \t]{0,3}(`{3,}|~{3,})[^\n]*$/gm, "").replace(/!\[([^\]]*)\]\([^)]*\)/g, "$1").replace(/\[([^\]]*)\]\([^)]*\)/g, "$1").replace(/^[ \t]{0,3}#{1,6}[ \t]+/gm, "").replace(/^[ \t]{0,3}(?:[-*+]|\d+[.)])[ \t]+/gm, "").replace(/^[ \t]{0,3}>[ \t]?/gm, "").replace(/(\*\*|__)(.*?)\1/g, "$2").replace(/(\*|_)(.*?)\1/g, "$2").replace(/~~(.*?)~~/g, "$1").replace(/`/g, "");
+}
+function estimateBubbleSize(text, { folded = false } = {}) {
+  const value = typeof text === "string" ? text : "";
+  let lines = 0;
+  let longest = 0;
+  let units = 0;
+  for (const char of value) {
+    if (char === "\n") {
+      lines += Math.max(1, Math.ceil(units / LAZY_LINE_UNITS));
+      if (units > longest) longest = units;
+      units = 0;
+    } else {
+      units += LAZY_WIDE_CHAR.test(char) ? 2 : 1;
+    }
+  }
+  lines += Math.max(1, Math.ceil(units / LAZY_LINE_UNITS));
+  if (units > longest) longest = units;
+  const height = Math.min(12e3, Math.max(38, lines * LAZY_LINE_HEIGHT + LAZY_BUBBLE_PADDING + (folded ? LAZY_FOLD_CONTROL : 0)));
+  const width = Math.min(600, Math.max(72, 24 + longest * 7));
+  return { height, width };
+}
+
 // src/client/message-jump.js
 var HIGHLIGHT_MS = 1800;
+var RECENTER_FALLBACK_MS = 120;
 var HIGHLIGHT_CLASS = "bt-message-jump";
 var hasMessageId = (target) => typeof target?.messageId === "string" && target.messageId !== "";
 var messageJumpTarget = (sessionId, target) => (Number.isInteger(target?.turn) || hasMessageId(target)) && !(target.group && target.synthetic && !hasMessageId(target)) ? {
@@ -43416,17 +43473,66 @@ function findMessageRow(root, { sessionId, sessionIds, turn, snippet, synthetic,
   if (messageId) return preferred.find((row) => rowMatchesMessageId(row, messageId));
   if (group) return synthetic ? void 0 : preferred[0];
   const match = normalized(snippet).replace(/^…/, "");
-  const matches2 = match ? preferred.filter((row) => normalized(row.textContent).includes(match)) : [];
+  const matches2 = match ? preferred.filter((row) => {
+    const raw = rowSearchText(row);
+    return normalized(raw).includes(match) || normalized(plainSearchText(raw)).includes(match) || normalized(row.textContent).includes(match);
+  }) : [];
   if (synthetic) return matches2.length === 1 ? matches2[0] : void 0;
   return matches2[0] ?? (allowFallback ? preferred[0] ?? rows2[0] : void 0);
 }
 var highlights = /* @__PURE__ */ new WeakMap();
+function rowOnScreen(row) {
+  if (typeof row?.getBoundingClientRect !== "function") return true;
+  const rect = row.getBoundingClientRect();
+  const view = row.ownerDocument?.defaultView ?? (typeof window !== "undefined" ? window : null);
+  const height = view?.innerHeight ?? 0;
+  if (rect.bottom <= 0 || rect.top >= height) return false;
+  if (typeof getComputedStyle === "function") {
+    for (let at3 = row.parentElement; at3; at3 = at3.parentElement) {
+      if (/(auto|scroll)/.test(getComputedStyle(at3).overflowY)) {
+        const bounds = at3.getBoundingClientRect();
+        return rect.bottom > bounds.top && rect.top < bounds.bottom;
+      }
+    }
+  }
+  return true;
+}
 function highlightMessage(row, onClear) {
   highlights.get(row)?.();
   row.scrollIntoView({ block: "center", behavior: "instant" });
   row.classList.add(HIGHLIGHT_CLASS);
+  let recenterObserver = null;
+  let recenterTimer = 0;
+  let recentered = false;
+  const stopRecenter = () => {
+    if (recenterObserver) {
+      recenterObserver.disconnect();
+      recenterObserver = null;
+    }
+    if (recenterTimer) {
+      clearTimeout(recenterTimer);
+      recenterTimer = 0;
+    }
+  };
+  const recenter = () => {
+    if (recentered) return;
+    stopRecenter();
+    if (!rowOnScreen(row)) return;
+    recentered = true;
+    row.scrollIntoView({ block: "center", behavior: "instant" });
+  };
+  if (typeof row.querySelector === "function" && row.querySelector("[data-bt-lazy]")) {
+    if (typeof MutationObserver === "function") {
+      recenterObserver = new MutationObserver(() => {
+        if (!row.querySelector("[data-bt-lazy]")) recenter();
+      });
+      recenterObserver.observe(row, { attributes: true, attributeFilter: ["data-bt-lazy"], subtree: true });
+    }
+    recenterTimer = setTimeout(recenter, RECENTER_FALLBACK_MS);
+  }
   const clear = () => {
     clearTimeout(timer3);
+    stopRecenter();
     row.classList.remove(HIGHLIGHT_CLASS);
     highlights.delete(row);
     onClear?.();
@@ -46298,6 +46404,8 @@ body[data-bt-layout=flat] .bt-think{max-width:calc(var(--bt-flat-w) * 100%)}
 /* Keep message tools outside paint containment; keep newest tail rows laid out at true height. */
 .bt-bubble,.bt-ububble{content-visibility:auto;contain-intrinsic-size:auto 160px}
 [data-bt-flow]>:nth-last-child(-n+12):not(.bt-earlier) :is(.bt-bubble,.bt-ububble){content-visibility:visible}
+.bt-bubble[data-bt-rendered],.bt-ububble[data-bt-rendered]{content-visibility:visible}
+.bt-bubble[data-bt-lazy],.bt-ububble[data-bt-lazy]{background:transparent}
 .bt-time-sep{display:flex;justify-content:center;align-items:center;height:28px;margin:14px 0 8px;font-size:12px;line-height:16px;color:var(--bt-ink-2);white-space:nowrap}
 .bt-activity{display:flex;align-items:center;gap:10px;margin:8px 0 4px 2px;font-size:14px;color:var(--bt-ink-2)}
 .bt-group-replies{display:contents}
@@ -78668,10 +78776,22 @@ function ReplyGuide({ box, active }) {
     });
   }, [long, scroller]);
   const activePill = view !== null;
+  const flushOutlineRef = (0, import_react60.useRef)(null);
   (0, import_react60.useEffect)(() => {
     const node = box.current;
-    if (!long || !scroller || !activePill || !node || typeof MutationObserver !== "function") return void 0;
+    if (!long || !scroller || !activePill || !node || typeof MutationObserver !== "function") {
+      flushOutlineRef.current = null;
+      return void 0;
+    }
+    let alive = true;
+    let outlineFrame = 0;
     const syncOutline = () => {
+      if (outlineFrame) {
+        cancelAnimationFrame(outlineFrame);
+        outlineFrame = 0;
+      }
+      flushOutlineRef.current = null;
+      if (!alive) return;
       const headings = headingsIn(node);
       headingsRef.current = headings;
       const nextOutline = outlineOf(headings);
@@ -78679,9 +78799,18 @@ function ReplyGuide({ box, active }) {
       const nextCurrent = sectionAt(headings.map((heading) => heading.getBoundingClientRect().top), top + PILL + SLACK);
       setView((prev) => prev && (prev.current !== nextCurrent || !sameOutline(prev.outline, nextOutline)) ? { current: nextCurrent, outline: nextOutline } : prev);
     };
-    const observer2 = new MutationObserver(syncOutline);
+    const observer2 = new MutationObserver((records) => {
+      if (Array.isArray(records) && !records.some((r) => r.type === "childList" || r.target?.parentElement?.closest?.(HEADINGS))) return;
+      flushOutlineRef.current = syncOutline;
+      if (!outlineFrame) outlineFrame = requestAnimationFrame(syncOutline);
+    });
     observer2.observe(node, { childList: true, subtree: true, characterData: true });
-    return () => observer2.disconnect();
+    return () => {
+      alive = false;
+      flushOutlineRef.current = null;
+      if (outlineFrame) cancelAnimationFrame(outlineFrame);
+      observer2.disconnect();
+    };
   }, [long, scroller, activePill]);
   (0, import_react60.useEffect)(() => {
     if (view === null) setMenu(false);
@@ -78714,10 +78843,14 @@ function ReplyGuide({ box, active }) {
   const [shown, leaving] = useLinger(view, 120);
   (0, import_react60.useLayoutEffect)(() => {
     if (shown) applyPlace(pill.current, placeRef.current);
-  });
+  }, [shown, leaving]);
   if (!shown || !scroller) return null;
-  const liveHeadings = box.current ? headingsIn(box.current) : headingsRef.current;
-  const outline2 = box.current ? outlineOf(liveHeadings) : shown.outline ?? [];
+  let outline2 = shown.outline ?? [];
+  if (box.current && (flushOutlineRef.current || headingsRef.current.some((heading) => !heading.isConnected))) {
+    const liveHeadings = headingsIn(box.current);
+    headingsRef.current = liveHeadings;
+    outline2 = outlineOf(liveHeadings);
+  }
   const toStart = () => {
     setMenu(false);
     if (box.current) glide(scroller, box.current.getBoundingClientRect().top - readingBand(scroller).top + GAP);
@@ -78745,10 +78878,14 @@ function ReplyGuide({ box, active }) {
           "aria-expanded": menu,
           "aria-label": t("Sections in this reply: {section}", { section: label }),
           title: label,
-          onClick: () => setMenu((value) => !value),
+          onClick: () => {
+            if (!menu) flushOutlineRef.current?.();
+            setMenu((value) => !value);
+          },
           onKeyDown: (event) => {
             if (event.key === "ArrowDown" && !menu) {
               event.preventDefault();
+              flushOutlineRef.current?.();
               setMenu(true);
             }
           }
@@ -80045,40 +80182,124 @@ function RelayEvent({ reply, bot, room: room2, sessionId, actions, latestPaused 
 }
 var MAX_SETTLED_ROWS = 120;
 var settledRows = /* @__PURE__ */ new Map();
+var roomProgressPolls = /* @__PURE__ */ new WeakMap();
+function startRoomProgressPoll(actions, sessionId, poll) {
+  poll.started = true;
+  const tick = async () => {
+    poll.timer = void 0;
+    if (poll.stopped) return;
+    let result;
+    let ok = false;
+    try {
+      result = await actions.roomProgress(sessionId);
+      ok = Array.isArray(result);
+    } catch {
+      ok = false;
+    }
+    if (poll.stopped) return;
+    if (ok) {
+      poll.delay = 1e3;
+      poll.last = result;
+      poll.hasLast = true;
+      for (const listener of Array.from(poll.listeners)) {
+        if (!poll.listeners.has(listener)) continue;
+        try {
+          listener(result);
+        } catch {
+        }
+      }
+    } else {
+      poll.delay = Math.min(poll.delay * 2, 3e4);
+    }
+    if (poll.stopped) return;
+    const hidden = typeof document !== "undefined" && document.hidden === true;
+    poll.timer = setTimeout(tick, hidden ? Math.max(5e3, poll.delay) : poll.delay);
+  };
+  void tick();
+}
+function subscribeRoomProgress(actions, sessionId, listener) {
+  if (typeof actions?.roomProgress !== "function") return () => {
+  };
+  let bySession = roomProgressPolls.get(actions);
+  if (bySession === void 0) {
+    bySession = /* @__PURE__ */ new Map();
+    roomProgressPolls.set(actions, bySession);
+  }
+  let poll = bySession.get(sessionId);
+  if (poll === void 0) {
+    poll = { listeners: /* @__PURE__ */ new Set(), timer: void 0, delay: 1e3, last: void 0, hasLast: false, started: false, stopped: false };
+    bySession.set(sessionId, poll);
+  }
+  poll.listeners.add(listener);
+  if (!poll.started) startRoomProgressPoll(actions, sessionId, poll);
+  else if (poll.hasLast) listener(poll.last);
+  return () => {
+    if (!poll.listeners.delete(listener)) return;
+    if (poll.listeners.size > 0) return;
+    poll.stopped = true;
+    clearTimeout(poll.timer);
+    if (bySession.get(sessionId) === poll) {
+      bySession.delete(sessionId);
+      if (bySession.size === 0) roomProgressPolls.delete(actions);
+    }
+  };
+}
+var groupRowsInflight = /* @__PURE__ */ new WeakMap();
+function groupRowsOnce(actions, sessionId, range, scopeKey = "") {
+  if (typeof actions?.groupRows !== "function") {
+    return { promise: Promise.resolve(null), release() {
+    } };
+  }
+  let byKey = groupRowsInflight.get(actions);
+  if (byKey === void 0) {
+    byKey = /* @__PURE__ */ new Map();
+    groupRowsInflight.set(actions, byKey);
+  }
+  const key = `${sessionId}:${range.from}:${range.to ?? ""}:${range.anchor ?? ""}:${scopeKey}`;
+  let entry = byKey.get(key);
+  const drop = () => {
+    if (byKey.get(key) === entry) {
+      byKey.delete(key);
+      if (byKey.size === 0) groupRowsInflight.delete(actions);
+    }
+  };
+  if (entry === void 0) {
+    const shared2 = Promise.resolve().then(() => actions.groupRows(sessionId, range.from, range.to, range.anchor)).finally(drop);
+    entry = { promise: shared2, refs: 0 };
+    byKey.set(key, entry);
+  }
+  entry.refs += 1;
+  let released = false;
+  return {
+    promise: entry.promise,
+    release() {
+      if (released) return;
+      released = true;
+      entry.refs -= 1;
+      if (entry.refs <= 0) drop();
+    }
+  };
+}
 function GroupReplies({ sessionId, callId, done, content, roster, actions, useRoster, useUi, useWork, openFile, parts }) {
   const { GroupMessage: GroupMessage2, EarlierUser: EarlierUser2, Shimmer: Shimmer2, workPhrase: workPhrase2 } = parts;
   const [live2, setLive] = (0, import_react62.useState)({ replies: [], speaking: [] });
   (0, import_react62.useEffect)(() => {
     if (done) return void 0;
-    let stop = false;
-    let timer3;
+    let disposed = false;
     let seen = "";
-    let delay = 1e3;
-    const tick = async () => {
-      try {
-        const result = await actions.roomProgress(sessionId);
-        if (stop) return;
-        if (Array.isArray(result)) {
-          delay = 1e3;
-          const entry = result.find((item) => item.callId === callId) ?? result[0];
-          const key = entry ? JSON.stringify([entry.replies, entry.speaking]) : "";
-          if (entry && key !== seen) {
-            seen = key;
-            setLive({ replies: entry.replies ?? [], speaking: [entry.speaking ?? []].flat() });
-          }
-        } else {
-          delay = Math.min(delay * 2, 3e4);
-        }
-      } catch {
-        if (stop) return;
-        delay = Math.min(delay * 2, 3e4);
+    const receive = (result) => {
+      if (disposed || !Array.isArray(result)) return;
+      const entry = result.find((item) => item.callId === callId) ?? result[0];
+      const key = entry ? JSON.stringify([entry.replies, entry.speaking]) : "";
+      if (entry && key !== seen) {
+        seen = key;
+        setLive({ replies: entry.replies ?? [], speaking: [entry.speaking ?? []].flat() });
       }
-      timer3 = setTimeout(tick, document.hidden ? Math.max(5e3, delay) : delay);
     };
-    void tick();
+    const unsubscribe = subscribeRoomProgress(actions, sessionId, receive);
     return () => {
-      stop = true;
-      clearTimeout(timer3);
+      disposed = true;
+      unsubscribe();
     };
   }, [done, sessionId, callId]);
   const resultText = done ? contentText(content) : "";
@@ -80111,9 +80332,13 @@ function GroupReplies({ sessionId, callId, done, content, roster, actions, useRo
     let timer3;
     let seen = "";
     let delay = 1e3;
+    const pendingRows = /* @__PURE__ */ new Set();
+    const scopeKey = quietKey === void 0 ? "" : `quiet:${quietKey}`;
     const tick = async () => {
+      const req = groupRowsOnce(actions, sessionId, range, scopeKey);
+      pendingRows.add(req);
       try {
-        const next = await actions.groupRows(sessionId, range.from, range.to, range.anchor);
+        const next = await req.promise;
         if (stop) return;
         if (next !== null && Array.isArray(next?.rows)) {
           delay = 1e3;
@@ -80130,6 +80355,9 @@ function GroupReplies({ sessionId, callId, done, content, roster, actions, useRo
       } catch {
         if (stop) return;
         delay = Math.min(delay * 2, 3e4);
+      } finally {
+        pendingRows.delete(req);
+        req.release();
       }
       timer3 = setTimeout(tick, document.hidden ? Math.max(5e3, delay) : delay);
     };
@@ -80137,6 +80365,8 @@ function GroupReplies({ sessionId, callId, done, content, roster, actions, useRo
     return () => {
       stop = true;
       clearTimeout(timer3);
+      for (const req of pendingRows) req.release();
+      pendingRows.clear();
     };
   }, [rowsKey, quietKey]);
   let replies = live2.replies;
@@ -81367,13 +81597,20 @@ var Bubble = memo(function Bubble2({ text, index, first = true, last = true, ros
   const { shown, folded, control, code, codeHead, shownMentionRefs } = useFold(text, { limit: fold, whole: whole2, live: live2, mentionRefs });
   const key = msgKey ? `${msgKey}:${index}` : void 0;
   const labels2 = mdLabels();
-  const linked = (0, import_react65.useMemo)(() => normalizeFileLinks(linkMentions(shown, roster.bots, selfId, mentionTime, shownMentionRefs)), [shown, roster.bots, selfId, mentionTime, shownMentionRefs]);
+  const row = (0, import_react65.useRef)(null);
+  const bubble = (0, import_react65.useRef)(null);
+  const near = useNearViewport(row, { eager: live2 });
+  const lazy = !near;
+  const linked = (0, import_react65.useMemo)(
+    () => lazy ? "" : normalizeFileLinks(linkMentions(shown, roster.bots, selfId, mentionTime, shownMentionRefs)),
+    [lazy, shown, roster.bots, selfId, mentionTime, shownMentionRefs]
+  );
   const openFile = (0, import_react65.useMemo)(() => typeof actions?.openFile === "function" ? (target) => actions.openFile(typeof target === "string" ? { path: target, sessionId, ...selfId ? { botId: selfId } : {} } : { ...target, sessionId: target?.sessionId ?? sessionId, ...selfId && !target?.botId ? { botId: selfId } : {} }) : void 0, [actions, sessionId, selfId]);
   const openPreviewUrl = (0, import_react65.useMemo)(() => typeof actions?.browserOpenUrl === "function" && selfId ? (url) => actions.browserOpenUrl(selfId, url) : void 0, [actions, selfId]);
   const revealFolder = (0, import_react65.useMemo)(() => typeof actions?.revealFolder === "function" ? (target) => actions.revealFolder(typeof target === "string" ? { path: target, sessionId } : { ...target, sessionId: target?.sessionId ?? sessionId }) : void 0, [actions, sessionId]);
   const mediaSessionId = imageSessionId ?? sessionId;
   const body = (0, import_react65.useMemo)(
-    () => linked === "" ? null : (0, import_react65.createElement)(import_dsh_client_ui_primitives.MarkdownText, {
+    () => lazy || linked === "" ? null : (0, import_react65.createElement)(import_dsh_client_ui_primitives.MarkdownText, {
       text: linked,
       streaming: live2,
       labels: labels2,
@@ -81385,16 +81622,19 @@ var Bubble = memo(function Bubble2({ text, index, first = true, last = true, ros
       ...revealFolder ? { onRevealFolder: revealFolder } : {},
       ...openPreviewUrl ? { onOpenPreview: openPreviewUrl } : {}
     }),
-    [linked, live2, labels2, mentions, mediaSessionId, selfId, openFile, revealFolder, openPreviewUrl]
+    [lazy, linked, live2, labels2, mentions, mediaSessionId, selfId, openFile, revealFolder, openPreviewUrl]
   );
-  const row = (0, import_react65.useRef)(null);
+  const size = (0, import_react65.useMemo)(() => lazy ? estimateBubbleSize(shown, { folded }) : null, [lazy, shown, folded]);
+  (0, import_react65.useLayoutEffect)(() => {
+    rememberLazyText(bubble.current, text);
+  }, [text]);
   const [toolsOpen, setToolsOpen] = (0, import_react65.useState)(false);
   useDismiss(toolsOpen, () => setToolsOpen(false), [row]);
   const tapTools = (event) => {
+    if (lazy) return;
     if (!noHover() || event.target instanceof Element && event.target.closest("a,button,input,textarea,select,pre,code,[role=button],[role=link]")) return;
     setToolsOpen((value) => !value);
   };
-  const bubble = (0, import_react65.useRef)(null);
   const area = foldArea(body, code, codeHead, actions);
   return (0, import_react65.createElement)(
     "div",
@@ -81413,12 +81653,21 @@ var Bubble = memo(function Bubble2({ text, index, first = true, last = true, ros
       lead,
       (0, import_react65.createElement)(
         "div",
-        { ref: bubble, className: "bt-bubble", "data-folded": folded || void 0, "data-text-interaction-source": textInteractionSource ? "" : void 0 },
-        control ? (0, import_react65.createElement)("div", { className: "bt-fold-body" }, area) : area,
-        control
+        {
+          ref: bubble,
+          className: "bt-bubble",
+          "data-folded": folded || void 0,
+          "data-bt-lazy": lazy ? "" : void 0,
+          "data-bt-rendered": near ? "" : void 0,
+          "aria-hidden": lazy ? "true" : void 0,
+          "data-text-interaction-source": textInteractionSource ? "" : void 0,
+          style: lazy ? { height: size.height, width: size.width } : void 0
+        },
+        near ? control ? (0, import_react65.createElement)("div", { className: "bt-fold-body" }, area) : area : null,
+        near ? control : null
       ),
-      (0, import_react65.createElement)(ReplyGuide, { box: bubble, active: !live2 && !folded }),
-      live2 ? null : (0, import_react65.createElement)(MessageTools, { text: folded ? text : shown, name: roster.byId[selfId]?.name ?? t("Bot"), sessionId, react: key ? (emoji) => actions.toggleReaction(msgKey, index, emoji, legacyMsgKeys) : void 0, actions, open: toolsOpen })
+      near ? (0, import_react65.createElement)(ReplyGuide, { box: bubble, active: !live2 && !folded }) : null,
+      near && !live2 ? (0, import_react65.createElement)(MessageTools, { text: folded ? text : shown, name: roster.byId[selfId]?.name ?? t("Bot"), sessionId, react: key ? (emoji) => actions.toggleReaction(msgKey, index, emoji, legacyMsgKeys) : void 0, actions, open: toolsOpen }) : null
     ),
     picked.length ? (0, import_react65.createElement)("div", { className: "bt-reacts" }, picked.map((emoji) => (0, import_react65.createElement)("button", {
       key: emoji,
@@ -81931,6 +82180,130 @@ var scrollParent = (node) => {
   }
   return null;
 };
+var lazyScrollRoots = /* @__PURE__ */ new WeakMap();
+var lazyObservers = /* @__PURE__ */ new WeakMap();
+var lazyCheckQueue = /* @__PURE__ */ new Set();
+var lazyCheckScheduled = false;
+var lazyScrollRootOf = (node) => {
+  if (!node) return null;
+  const cached = lazyScrollRoots.get(node);
+  if (cached !== void 0 && cached.parent === node.parentElement) return cached.root;
+  const root = scrollParent(node);
+  lazyScrollRoots.set(node, { root, parent: node.parentElement });
+  return root;
+};
+var lazyIsLastMessageRow = (node, lastByFlow) => {
+  const anchor = node?.closest?.("[data-bt-message-session]");
+  if (!anchor) return false;
+  const flow = anchor.closest("[data-bt-flow]");
+  if (!flow) return false;
+  if (!lastByFlow.has(flow)) {
+    const rows2 = flow.querySelectorAll("[data-bt-message-session]");
+    lastByFlow.set(flow, rows2.length > 0 ? rows2[rows2.length - 1] : null);
+  }
+  return lastByFlow.get(flow) === anchor;
+};
+var lazyWithinMargin = (node, margin2, rootRects) => {
+  if (typeof node?.getBoundingClientRect !== "function") return true;
+  const rect = node.getBoundingClientRect();
+  const root = lazyScrollRootOf(node);
+  if (root) {
+    let bounds = rootRects.get(root);
+    if (bounds === void 0) {
+      bounds = root.getBoundingClientRect();
+      rootRects.set(root, bounds);
+    }
+    return rect.bottom >= bounds.top - margin2 && rect.top <= bounds.bottom + margin2;
+  }
+  const height = typeof window !== "undefined" ? window.innerHeight : 0;
+  return rect.bottom >= -margin2 && rect.top <= height + margin2;
+};
+var lazyObserveNear = (node, margin2, callback) => {
+  const root = lazyScrollRootOf(node);
+  const key = root ?? (typeof document !== "undefined" ? document : null);
+  if (key === null) return () => {
+  };
+  let entry = lazyObservers.get(key);
+  if (!entry) {
+    const callbacks = /* @__PURE__ */ new Map();
+    const observer2 = new IntersectionObserver((entries3) => {
+      for (const item of entries3) {
+        if (!item.isIntersecting) continue;
+        const notify2 = callbacks.get(item.target);
+        if (!notify2) continue;
+        callbacks.delete(item.target);
+        observer2.unobserve(item.target);
+        notify2();
+      }
+    }, { root, rootMargin: `${margin2}px 0px`, threshold: 0 });
+    entry = { observer: observer2, callbacks };
+    lazyObservers.set(key, entry);
+  }
+  entry.callbacks.set(node, callback);
+  entry.observer.observe(node);
+  return () => {
+    if (entry.callbacks.get(node) !== callback) return;
+    entry.callbacks.delete(node);
+    entry.observer.unobserve(node);
+    if (entry.callbacks.size === 0) {
+      entry.observer.disconnect();
+      lazyObservers.delete(key);
+    }
+  };
+};
+var lazyRunChecks = (tasks) => {
+  const lastByFlow = /* @__PURE__ */ new Map();
+  const rootRects = /* @__PURE__ */ new Map();
+  for (const task of tasks) task(lastByFlow, rootRects);
+};
+var scheduleLazyCheck = (task) => {
+  lazyCheckQueue.add(task);
+  if (lazyCheckScheduled) return;
+  if (typeof requestAnimationFrame !== "function") {
+    const tasks = [...lazyCheckQueue];
+    lazyCheckQueue.clear();
+    lazyRunChecks(tasks);
+    return;
+  }
+  lazyCheckScheduled = true;
+  requestAnimationFrame(() => {
+    lazyCheckScheduled = false;
+    const tasks = [...lazyCheckQueue];
+    lazyCheckQueue.clear();
+    lazyRunChecks(tasks);
+  });
+};
+function useNearViewport(ref, { eager = false, margin: margin2 = 800 } = {}) {
+  const [near, setNear] = (0, import_react65.useState)(() => eager || typeof IntersectionObserver !== "function" || typeof document === "undefined" || (document.documentElement?.clientHeight ?? 0) === 0 || document.documentElement?.dataset?.dsbDesktop !== void 0);
+  (0, import_react65.useLayoutEffect)(() => {
+    if (near) return void 0;
+    if (eager) {
+      setNear(true);
+      return void 0;
+    }
+    const node = ref.current;
+    if (!node) return void 0;
+    let cancelled = false;
+    let unsubscribe = null;
+    const task = (lastByFlow, rootRects) => {
+      if (cancelled) return;
+      if (lazyIsLastMessageRow(node, lastByFlow) || lazyWithinMargin(node, margin2, rootRects)) {
+        setNear(true);
+        return;
+      }
+      unsubscribe = lazyObserveNear(node, margin2, () => {
+        if (!cancelled) setNear(true);
+      });
+    };
+    scheduleLazyCheck(task);
+    return () => {
+      cancelled = true;
+      lazyCheckQueue.delete(task);
+      unsubscribe?.();
+    };
+  }, [near, eager, margin2]);
+  return near;
+}
 function MaskedUserInline({ text, spans, revealed: controlledRevealed = null, onToggle = null }) {
   const [localRevealed, setLocalRevealed] = (0, import_react65.useState)(() => /* @__PURE__ */ new Set());
   (0, import_react65.useEffect)(() => {
@@ -81984,6 +82357,12 @@ function MaskedUserInline({ text, spans, revealed: controlledRevealed = null, on
 function EarlierUser({ row, sessionId, roster, actions, renderUserAttachments, renderUserText, showTime = false }) {
   const fullText = row.text ?? "";
   const customRender = typeof renderUserText === "function" ? renderUserText : typeof actions?.renderUserText === "function" ? actions.renderUserText : null;
+  const hasRich = typeof renderUserAttachments === "function" && ((row.imageRefs?.length ?? 0) > 0 || (row.fileRefs?.length ?? 0) > 0);
+  const fileNames = !hasRich && Array.isArray(row.fileRefs) && row.fileRefs.length > 0 ? row.fileRefs.map((file) => file.name).filter(Boolean).join(", ") : "";
+  const rowRef = (0, import_react65.useRef)(null);
+  const bubbleRef = (0, import_react65.useRef)(null);
+  const near = useNearViewport(rowRef, { eager: hasRich || Boolean(row.images) || fileNames !== "" });
+  const lazy = !near;
   const fullSecrets = (0, import_react65.useMemo)(() => detectSecrets(fullText), [fullText]);
   const { shown, folded, control, code, codeHead, shownMentionRefs } = useFold(fullText, {
     markdown: customRender === null && fullSecrets.length === 0,
@@ -82002,10 +82381,11 @@ function EarlierUser({ row, sessionId, roster, actions, renderUserAttachments, r
     });
   };
   const secretSpans = (0, import_react65.useMemo)(
-    () => fullSecrets.length > 0 ? projectSecretsToSlice(fullText, shown, fullSecrets) : [],
-    [fullText, shown, fullSecrets]
+    () => !lazy && fullSecrets.length > 0 ? projectSecretsToSlice(fullText, shown, fullSecrets) : [],
+    [lazy, fullText, shown, fullSecrets]
   );
-  const body = fullText && shown !== "" ? customRender !== null ? (0, import_react65.createElement)(
+  const hasBody = Boolean(fullText && shown !== "");
+  const body = !lazy && hasBody ? customRender !== null ? (0, import_react65.createElement)(
     "div",
     { className: "bt-umasked", style: { whiteSpace: "pre-wrap" } },
     customRender({
@@ -82026,22 +82406,33 @@ function EarlierUser({ row, sessionId, roster, actions, renderUserAttachments, r
     actions.openSession(target);
   } }, (0, import_react65.createElement)(import_dsh_client_ui_primitives.MarkdownText, { text: linkMentions(shown, roster.bots, void 0, row.time, shownMentionRefs), labels: mdLabels(), variant: "compact" })) : null;
   const area = foldArea(body, code, codeHead, actions);
-  const hasRich = typeof renderUserAttachments === "function" && ((row.imageRefs?.length ?? 0) > 0 || (row.fileRefs?.length ?? 0) > 0);
   const attachments = hasRich ? renderUserAttachments(row) : null;
-  const fileNames = !hasRich && Array.isArray(row.fileRefs) && row.fileRefs.length > 0 ? row.fileRefs.map((file) => file.name).filter(Boolean).join(", ") : "";
-  const showBubble = Boolean(body || code !== void 0 || !hasRich && (row.images || fileNames));
+  const showBubble = Boolean(hasBody || code !== void 0 || !hasRich && (row.images || fileNames));
+  const size = (0, import_react65.useMemo)(() => lazy ? estimateBubbleSize(shown, { folded }) : null, [lazy, shown, folded]);
+  (0, import_react65.useLayoutEffect)(() => {
+    rememberLazyText(bubbleRef.current, fullText);
+  }, [fullText]);
   const hasMeta = row.via !== void 0 || showTime && Number.isFinite(row.time);
   return (0, import_react65.createElement)(
     "div",
-    { className: "bt-urow", ...messageAnchor(row.sessionId ?? sessionId, row.turn, "prompt", sessionEventMessageId(row.seq)) },
+    { ref: rowRef, className: "bt-urow", ...messageAnchor(row.sessionId ?? sessionId, row.turn, "prompt", sessionEventMessageId(row.seq)) },
     attachments,
     showBubble ? (0, import_react65.createElement)(
       "div",
-      { className: "bt-ububble", "data-folded": folded || void 0, "data-text-interaction-source": body || code !== void 0 ? "" : void 0 },
-      control ? (0, import_react65.createElement)("div", { className: "bt-fold-body" }, area) : area,
-      control,
-      !hasRich && row.images ? (0, import_react65.createElement)("span", { className: "bt-uimages", "data-text-interaction-exclude": "" }, row.images === 1 ? t("1 image") : t("{count} images", { count: row.images })) : null,
-      fileNames ? (0, import_react65.createElement)("span", { className: "bt-uimages", "data-text-interaction-exclude": "" }, fileNames) : null
+      {
+        ref: bubbleRef,
+        className: "bt-ububble",
+        "data-folded": folded || void 0,
+        "data-bt-lazy": lazy ? "" : void 0,
+        "data-bt-rendered": near ? "" : void 0,
+        "aria-hidden": lazy ? "true" : void 0,
+        "data-text-interaction-source": hasBody || code !== void 0 ? "" : void 0,
+        style: lazy ? { height: size.height, width: size.width } : void 0
+      },
+      near ? control ? (0, import_react65.createElement)("div", { className: "bt-fold-body" }, area) : area : null,
+      near ? control : null,
+      near && !hasRich && row.images ? (0, import_react65.createElement)("span", { className: "bt-uimages", "data-text-interaction-exclude": "" }, row.images === 1 ? t("1 image") : t("{count} images", { count: row.images })) : null,
+      near && fileNames ? (0, import_react65.createElement)("span", { className: "bt-uimages", "data-text-interaction-exclude": "" }, fileNames) : null
     ) : null,
     hasMeta ? (0, import_react65.createElement)(
       "div",
@@ -82686,15 +83077,10 @@ function TriggerCell({ node, sessionId, openFile, useRoster, useSessions, useTur
   (0, import_react65.useLayoutEffect)(() => {
     if (relayed) actions.noteTurnPeer(sessionId, turn, source.senderSessionId);
   }, [relayed, sessionId, turn, source.senderSessionId]);
-  const order = useSessions((list) => {
-    const outline2 = list.projectionsBySession?.[sessionId]?.values?.turnOutline ?? list.byId[sessionId]?.projectionValues?.turnOutline;
-    return Array.isArray(outline2) ? outline2.map((entry) => entry.turn).join(",") : "";
-  });
-  const peers = useTurnClock((state) => {
-    if (!relayed) return "";
-    const turns2 = state[sessionId] ?? {};
-    return Object.keys(turns2).filter((key) => turns2[key].peer !== void 0).map((key) => `${key}:${turns2[key].peer}`).join(",");
-  });
+  const order = useSessions((list) => outlineSummary(
+    list.projectionsBySession?.[sessionId]?.values?.turnOutline ?? list.byId?.[sessionId]?.projectionValues?.turnOutline
+  ).order);
+  const peers = useTurnClock((state) => relayed ? peersKeyOfTurns(state[sessionId]) : "");
   const visit = useUi((state) => state.visits?.[sessionId]);
   const hiddenTurns = roster.exchangeTurns[sessionId];
   const unreadOpening = useTurnClock((state) => {
@@ -82763,12 +83149,7 @@ function TriggerCell({ node, sessionId, openFile, useRoster, useSessions, useTur
       if (source.role === "resume" || source.resumed === true) return (0, import_react65.createElement)("div", { className: "bt-event" }, t("Picked up its work after a restart"));
       if (source.role === "retry" || source.retried === true) return (0, import_react65.createElement)("div", { className: "bt-event" }, t("Asked to make the tool call it wrote as text"));
       if (source.role === "continue") return (0, import_react65.createElement)("div", { className: "bt-event" }, t("Went on after the failed turn"));
-      const run2 = relayed ? commRunOf(
-        order.split(",").filter(Boolean).map(Number),
-        Object.fromEntries(peers.split(",").filter(Boolean).map((pair2) => [Number(pair2.slice(0, pair2.indexOf(":"))), pair2.slice(pair2.indexOf(":") + 1)])),
-        turn,
-        hiddenTurns
-      ) : null;
+      const run2 = relayed ? commRunFromIndex(commRunIndexOf(order, parsedPeers(peers), hiddenTurns), turn) : null;
       if (run2 === "folded") return null;
       const sender = roster.byId[source.senderSessionId] ?? { id: source.senderSessionId, name: source.senderName ?? t("a Bot"), color: "gray" };
       const count = run2?.count ?? (isHiddenTurn(roster, sessionId, turn) ? 2 : 1);
@@ -82876,14 +83257,126 @@ function nextTurnStart(turns2, turn) {
   }
   return lo < ordered.length ? ordered[lo][1] : void 0;
 }
-function openingTurn(turns2, firstTurns, hiddenTurns) {
-  if (!turns2 || !firstTurns) return null;
+var outlineSummaryCache = /* @__PURE__ */ new WeakMap();
+var EMPTY_OUTLINE_SUMMARY = Object.freeze({ order: "", length: 0, lastTurn: void 0 });
+function outlineSummary(outline2) {
+  if (!Array.isArray(outline2)) return EMPTY_OUTLINE_SUMMARY;
+  const length = outline2.length;
+  const cached = outlineSummaryCache.get(outline2);
+  if (cached !== void 0 && cached.length === length) {
+    if (length === 0) return cached;
+    if (cached.lastTurn === outline2[length - 1]?.turn) return cached;
+  }
+  const raw = outline2.map((entry) => entry?.turn);
+  const summary = { order: raw.join(","), length, lastTurn: length === 0 ? void 0 : raw[length - 1] };
+  outlineSummaryCache.set(outline2, summary);
+  return summary;
+}
+var relayOrderCache = /* @__PURE__ */ new Map();
+function parsedRelayOrder(order) {
+  let turns2 = relayOrderCache.get(order);
+  if (turns2 !== void 0) return turns2;
+  turns2 = order === "" ? [] : order.split(",").filter(Boolean).map(Number);
+  if (relayOrderCache.size >= 64) relayOrderCache.clear();
+  relayOrderCache.set(order, turns2);
+  return turns2;
+}
+var hiddenTurnsKeyCache = /* @__PURE__ */ new WeakMap();
+function hiddenTurnsKey(hiddenTurns) {
+  if (!Array.isArray(hiddenTurns) || hiddenTurns.length === 0) return "";
+  const length = hiddenTurns.length;
+  const last = hiddenTurns[length - 1];
+  const cached = hiddenTurnsKeyCache.get(hiddenTurns);
+  if (cached !== void 0 && cached.length === length && cached.last === last) return cached.key;
+  const key = hiddenTurns.join(",");
+  hiddenTurnsKeyCache.set(hiddenTurns, { length, last, key });
+  return key;
+}
+var turnPeersCache = /* @__PURE__ */ new WeakMap();
+function peersKeyOfTurns(turns2) {
+  if (!turns2) return "";
+  const cached = turnPeersCache.get(turns2);
+  if (cached !== void 0) return cached;
+  const key = Object.keys(turns2).filter((turn) => turns2[turn].peer !== void 0).map((turn) => `${turn}:${turns2[turn].peer}`).join(",");
+  turnPeersCache.set(turns2, key);
+  return key;
+}
+var parsedPeersCache = /* @__PURE__ */ new Map();
+var EMPTY_PEERS = Object.freeze({});
+function parsedPeers(peers) {
+  if (peers === "") return EMPTY_PEERS;
+  const cached = parsedPeersCache.get(peers);
+  if (cached !== void 0) return cached;
+  const map = {};
+  for (const pair2 of peers.split(",").filter(Boolean)) {
+    const at3 = pair2.indexOf(":");
+    map[Number(pair2.slice(0, at3))] = pair2.slice(at3 + 1);
+  }
+  const frozen = Object.freeze(map);
+  if (parsedPeersCache.size >= 64) parsedPeersCache.clear();
+  parsedPeersCache.set(peers, frozen);
+  return frozen;
+}
+var commRunIndexCache = /* @__PURE__ */ new WeakMap();
+function commRunIndexOf(order, peers, hiddenTurns) {
+  let byOrder2 = commRunIndexCache.get(peers);
+  if (byOrder2 === void 0) {
+    byOrder2 = /* @__PURE__ */ new Map();
+    commRunIndexCache.set(peers, byOrder2);
+  }
+  let byHidden = byOrder2.get(order);
+  if (byHidden === void 0) {
+    if (byOrder2.size >= 8) byOrder2.clear();
+    byHidden = /* @__PURE__ */ new Map();
+    byOrder2.set(order, byHidden);
+  }
+  const key = hiddenTurnsKey(hiddenTurns);
+  let index = byHidden.get(key);
+  if (index === void 0) {
+    if (byHidden.size >= 8) byHidden.clear();
+    index = commRunIndex(parsedRelayOrder(order), peers, hiddenTurns ?? []);
+    byHidden.set(key, index);
+  }
+  return index;
+}
+var parsedFirstTurns = /* @__PURE__ */ new Map();
+function parsedFirstTurnsOf(firstTurns) {
+  const cached = parsedFirstTurns.get(firstTurns);
+  if (cached !== void 0) return cached;
+  const listed = firstTurns.split(",").map(Number);
+  const parsed = { listed, listedSet: new Set(listed) };
+  if (parsedFirstTurns.size >= 64) parsedFirstTurns.clear();
+  parsedFirstTurns.set(firstTurns, parsed);
+  return parsed;
+}
+var openingTurnCache = /* @__PURE__ */ new WeakMap();
+function computeOpeningTurn(turns2, firstTurns, hiddenTurns) {
   const start = nextTurnStart(turns2, -Infinity);
   if (start === void 0) return null;
   const turn = Number(Object.keys(turns2).filter((key) => turns2[key].first === start)[0]);
-  const listed = firstTurns.split(",").map(Number);
+  const { listed, listedSet } = parsedFirstTurnsOf(firstTurns);
   const earlier = listed.filter((entry) => entry < turn);
-  return listed.includes(turn) && earlier.every((entry) => hiddenTurns?.includes(entry)) ? { turn, start } : null;
+  return listedSet.has(turn) && earlier.every((entry) => hiddenTurns?.includes(entry)) ? { turn, start } : null;
+}
+function openingTurn(turns2, firstTurns, hiddenTurns) {
+  if (!turns2 || !firstTurns) return null;
+  let byOrder2 = openingTurnCache.get(turns2);
+  if (byOrder2 === void 0) {
+    byOrder2 = /* @__PURE__ */ new Map();
+    openingTurnCache.set(turns2, byOrder2);
+  }
+  let byHidden = byOrder2.get(firstTurns);
+  if (byHidden === void 0) {
+    if (byOrder2.size >= 8) byOrder2.clear();
+    byHidden = /* @__PURE__ */ new Map();
+    byOrder2.set(firstTurns, byHidden);
+  }
+  const hiddenKey = hiddenTurnsKey(hiddenTurns);
+  if (byHidden.has(hiddenKey)) return byHidden.get(hiddenKey);
+  const result = computeOpeningTurn(turns2, firstTurns, hiddenTurns);
+  if (byHidden.size >= 8) byHidden.clear();
+  byHidden.set(hiddenKey, result);
+  return result;
 }
 var unseenSince = (visit, time) => typeof visit?.seen === "number" && time > visit.seen && time <= visit.entered;
 function TurnTailCell({ turn: location2, sessionId, useTurnClock, useUi, actions }) {
@@ -112814,6 +113307,13 @@ function ConnectionIslandPod({ status, onReconnect }) {
     action: isError && typeof onReconnect === "function" ? (0, import_react118.createElement)("button", { type: "button", className: "bt-soft bt-soft-sm bt-island-conn-btn", onClick: onReconnect }, t("Reconnect")) : null
   });
 }
+var ANCHOR_ATTRS = ["data-bt-center", "data-bt-flow", "data-bt-scroll", "data-bt-column"];
+var ANCHOR_SELS = ANCHOR_ATTRS.map((attr) => `[${attr}]`);
+var [SEL_CENTER, SEL_FLOW, SEL_SCROLL, SEL_COLUMN] = ANCHOR_SELS;
+var STRUCTURAL_SELECTOR = `${ANCHOR_SELS},.bt-earlier`;
+var SEL_COMPOSER = "[data-bt-composer]";
+var SEL_TO_BOTTOM = "[data-bt-to-bottom]";
+var ATTR_FOLLOW = "data-bt-following-tail";
 function findCleanHistoryAnchor(scope, ownHost) {
   const hasForeignEarlier = (root) => {
     for (const node of root.querySelectorAll(".bt-earlier")) {
@@ -112821,14 +113321,14 @@ function findCleanHistoryAnchor(scope, ownHost) {
     }
     return false;
   };
-  const flow = scope.querySelector("[data-bt-flow]");
+  const flow = scope.querySelector(SEL_FLOW);
   if (flow) {
     if (hasForeignEarlier(flow)) return null;
     return flow.parentElement ? { parent: flow.parentElement, before: flow } : null;
   }
-  const scroller = scope.querySelector("[data-bt-scroll]");
+  const scroller = scope.querySelector(SEL_SCROLL);
   if (!scroller) return null;
-  const column = scroller.querySelector("[data-bt-column]") ?? scroller;
+  const column = scroller.querySelector(SEL_COLUMN) ?? scroller;
   if (hasForeignEarlier(column)) return null;
   return { parent: column, before: column.firstChild };
 }
@@ -112859,9 +113359,32 @@ function InlineCleanHistory({ sessionId, headRef, roster, actions, useUi, onMoun
         const head = headRef.current;
         if (!head?.isConnected) return null;
         syncHostAncestors(head);
-        return head.closest?.("[data-bt-center]") ?? null;
+        return head.closest?.(SEL_CENTER) ?? null;
       }
-      return document.querySelector("[data-bt-center]") ?? null;
+      return document.querySelector(SEL_CENTER) ?? null;
+    };
+    const root = document.body ?? document.documentElement;
+    let observed = [];
+    const bindObserver = (scope) => {
+      if (!observer2) return;
+      const next = scope?.isConnected && host.isConnected && scope.contains(host) ? [scope] : [root];
+      if (next[0] === scope) {
+        for (let p = scope.parentNode; p?.nodeType === 1; p = p.parentNode) {
+          next.push(p);
+          if (p === root) break;
+        }
+      }
+      if (next.length === observed.length && next.every((n, i) => n === observed[i])) return;
+      observer2.disconnect();
+      observed = next;
+      observer2.observe(next[0], { childList: true, subtree: true, attributes: true, attributeFilter: ANCHOR_ATTRS });
+      for (let i = 1; i < next.length; i += 1) observer2.observe(next[i], { childList: true });
+    };
+    const hasStructural = (nodes, head) => {
+      for (const n of nodes) {
+        if (n.nodeType === 1 && !host.contains(n) && (head && n.contains(head) || n.matches?.(STRUCTURAL_SELECTOR) || n.querySelector?.(STRUCTURAL_SELECTOR))) return true;
+      }
+      return false;
     };
     const sync2 = () => {
       scheduled = false;
@@ -112871,6 +113394,7 @@ function InlineCleanHistory({ sessionId, headRef, roster, actions, useUi, onMoun
       const target = scope ? findCleanHistoryAnchor(scope, host) : null;
       if (!target) {
         if (host.isConnected) host.remove();
+        bindObserver(scope);
         setPortal(null);
         report(false);
         return;
@@ -112879,7 +113403,8 @@ function InlineCleanHistory({ sessionId, headRef, roster, actions, useUi, onMoun
       if (before !== host && (host.parentElement !== parent || host.nextSibling !== before)) {
         parent.insertBefore(host, before);
       }
-      const scroller = scope.querySelector("[data-bt-scroll]") ?? parent;
+      bindObserver(scope);
+      const scroller = scope.querySelector(SEL_SCROLL) ?? parent;
       setPortal((prev) => prev?.host === host && prev?.scroller === scroller ? prev : { host, scroller });
       report(true);
     };
@@ -112889,17 +113414,16 @@ function InlineCleanHistory({ sessionId, headRef, roster, actions, useUi, onMoun
       const id = typeof requestAnimationFrame === "function" ? requestAnimationFrame(sync2) : setTimeout(sync2, 0);
       if (scheduled) frame3 = id;
     };
-    const root = document.body ?? document.documentElement;
     const observer2 = typeof MutationObserver === "function" && root ? new MutationObserver((records) => {
       if (records.every((record) => host.contains(record.target))) return;
+      const head = headRef?.current ?? null;
       const scope = host.isConnected ? scopeOf() : null;
       if (scope && scope.contains(host)) {
-        const touchesScope = records.some((record) => record.target === scope || scope.contains(record.target) || Boolean(record.target?.contains?.(scope)));
-        if (!touchesScope) return;
+        const relevant = records.some((r) => !host.contains(r.target) && (r.type === "attributes" || (r.target === scope || scope.contains(r.target)) && (r.target === host.parentElement || hasStructural(r.addedNodes, head) || hasStructural(r.removedNodes, head))));
+        if (!relevant) return;
       }
       schedule();
     }) : null;
-    observer2?.observe(root, { childList: true, subtree: true, attributes: true, attributeFilter: ["data-bt-center", "data-bt-flow", "data-bt-scroll", "data-bt-column"] });
     sync2();
     return () => {
       active = false;
@@ -113281,11 +113805,11 @@ function HeaderPill({ sessionId, useRoster, useSessions, useSessionStatus, useSe
 function pinWatch() {
   let button = null;
   return (scroller) => {
-    const following = scroller.getAttribute?.("data-bt-following-tail");
+    const following = scroller.getAttribute?.(ATTR_FOLLOW);
     if (following === "true") return false;
     if (following === "false") return true;
     if (button?.isConnected && (scroller.contains(button) || scroller.parentElement?.contains(button))) return true;
-    button = scroller.querySelector?.("[data-bt-to-bottom]") ?? scroller.parentElement?.querySelector?.("[data-bt-to-bottom]") ?? null;
+    button = scroller.querySelector?.(SEL_TO_BOTTOM) ?? scroller.parentElement?.querySelector?.(SEL_TO_BOTTOM) ?? null;
     return button !== null;
   };
 }
@@ -113294,28 +113818,65 @@ function useTranscriptView(headRef) {
   (0, import_react118.useEffect)(() => {
     let frame3 = 0;
     let watched = null;
+    let watchedCenter = null;
+    let watchedComposer = null;
+    let cachedInset = 0;
+    let insetDirty = true;
+    let lastInsetStyle = "";
+    let hadDivider = false;
+    let lastUnpinned = null;
     const unpinned = pinWatch();
-    const inComposer = (record) => {
-      const target = record.target;
-      const el = target?.nodeType === 1 ? target : target?.parentElement;
-      return typeof el?.closest === "function" && el.closest("[data-bt-composer]") !== null;
+    const STYLE_OPTS = { attributes: true, attributeFilter: ["style", "class"] };
+    const insetSig = () => [watched, watchedCenter].map((el) => (el?.style?.cssText ?? "").match(/--[^;]+/g)?.join(";") ?? "").join("|");
+    const syncComposer = () => {
+      const next = watched?.querySelector?.(SEL_COMPOSER) ?? watchedCenter?.querySelector?.(SEL_COMPOSER) ?? null;
+      if (next === watchedComposer) return;
+      if (watchedComposer) ro?.unobserve?.(watchedComposer);
+      if (watchedComposer = next) ro?.observe(next);
     };
+    const inComposer = ({ target: t2 }) => Boolean((t2?.nodeType === 1 ? t2 : t2?.parentElement)?.closest?.(SEL_COMPOSER));
     const observer2 = new MutationObserver((records) => {
-      if (records.length > 0 && records.every(inComposer)) return;
+      if (records.length > 0 && records.every(inComposer)) {
+        if (watched?.isConnected && !watchedComposer?.isConnected) syncComposer();
+        return;
+      }
+      if (!records.some((r) => r.type === "attributes") && watched?.isConnected && lastUnpinned === false && !hadDivider && watched.getAttribute?.(ATTR_FOLLOW) === "true" && !newDividerIn(watched)) return;
       schedule();
     });
-    const ro = typeof ResizeObserver === "function" ? new ResizeObserver(() => schedule()) : null;
+    const onResize2 = () => {
+      insetDirty = true;
+      schedule();
+    };
+    const styleObserver = new MutationObserver((records) => {
+      const nextStyle = insetSig();
+      if (!records.some((r) => r.attributeName === "class") && nextStyle === lastInsetStyle) return;
+      lastInsetStyle = nextStyle;
+      onResize2();
+    });
+    const ro = typeof ResizeObserver === "function" ? new ResizeObserver(onResize2) : null;
     const measure = () => {
       frame3 = 0;
-      const scroller = watched?.isConnected ? watched : document.querySelector("[data-bt-scroll]");
+      const scroller = watched?.isConnected ? watched : document.querySelector(SEL_SCROLL);
       if (scroller !== watched) {
         observer2.disconnect();
+        styleObserver.disconnect();
         ro?.disconnect();
         watched = scroller;
+        watchedCenter = scroller?.closest?.(SEL_CENTER) ?? null;
+        watchedComposer = null;
+        insetDirty = true;
+        hadDivider = false;
+        lastUnpinned = null;
+        lastInsetStyle = insetSig();
         if (scroller) {
-          observer2.observe(scroller, { childList: true, subtree: true, attributes: true, attributeFilter: ["data-bt-following-tail"] });
+          observer2.observe(scroller, { childList: true, subtree: true, attributes: true, attributeFilter: [ATTR_FOLLOW] });
+          styleObserver.observe(scroller, STYLE_OPTS);
+          if (watchedCenter && watchedCenter !== scroller) styleObserver.observe(watchedCenter, STYLE_OPTS);
           ro?.observe(scroller);
+          syncComposer();
         }
+      } else if (scroller && !watchedComposer?.isConnected) {
+        syncComposer();
       }
       if (!scroller) {
         setView(null);
@@ -113325,18 +113886,24 @@ function useTranscriptView(headRef) {
       const headNode = headRef?.current?.isConnected ? headRef.current : null;
       const headerBottom = headNode?.getBoundingClientRect?.().bottom ?? box.top + 50;
       const sep = newDividerIn(scroller);
+      hadDivider = sep !== null;
       let divider = null;
       if (sep) {
         const at3 = sep.getBoundingClientRect();
         divider = at3.bottom <= headerBottom ? "above" : at3.top >= box.bottom ? "below" : "in-view";
       }
-      const composerInset = parseFloat(getComputedStyle(scroller).getPropertyValue("--bt-composer-inset")) || 0;
+      if (insetDirty) {
+        cachedInset = parseFloat(getComputedStyle(scroller).getPropertyValue("--bt-composer-inset")) || 0;
+        insetDirty = false;
+      }
+      const nextUnpinned = unpinned(scroller);
+      lastUnpinned = nextUnpinned;
       const next = {
-        unpinned: unpinned(scroller),
+        unpinned: nextUnpinned,
         divider,
         center: Math.round(box.left + box.width / 2),
         top: Math.round(headerBottom + 8),
-        bottom: Math.round(viewBottom() - box.bottom + composerInset + 8)
+        bottom: Math.round(viewBottom() - box.bottom + cachedInset + 8)
       };
       setView((prev) => prev && Object.keys(next).every((key) => prev[key] === next[key]) ? prev : next);
     };
@@ -113347,19 +113914,21 @@ function useTranscriptView(headRef) {
       if (watched?.isConnected && event.target !== watched) return;
       schedule();
     };
-    document.addEventListener("scroll", onScroll, true);
-    window.addEventListener("resize", schedule);
-    window.visualViewport?.addEventListener("resize", schedule);
-    window.visualViewport?.addEventListener("scroll", schedule);
+    const vv = window.visualViewport;
+    const listen = (op) => {
+      document[op]("scroll", onScroll, true);
+      window[op]("resize", onResize2);
+      vv?.[op]("resize", onResize2);
+      vv?.[op]("scroll", schedule);
+    };
+    listen("addEventListener");
     schedule();
     return () => {
       cancelAnimationFrame(frame3);
       observer2.disconnect();
+      styleObserver.disconnect();
       ro?.disconnect();
-      document.removeEventListener("scroll", onScroll, true);
-      window.removeEventListener("resize", schedule);
-      window.visualViewport?.removeEventListener("resize", schedule);
-      window.visualViewport?.removeEventListener("scroll", schedule);
+      listen("removeEventListener");
     };
   }, []);
   return view;
@@ -113394,7 +113963,7 @@ function NewMessagePills({ sessionId, headRef, useSessions, useUi, useTurnClock 
   const showDown = unpinned && fresh > 0 && !release2.dismissed;
   const showUp = view?.divider === "above" && !above.seen && !above.dismissed;
   (0, import_react118.useEffect)(() => {
-    const scroller = document.querySelector("[data-bt-scroll]");
+    const scroller = document.querySelector(SEL_SCROLL);
     if (!scroller) return void 0;
     scroller.toggleAttribute("data-bt-news", showDown);
     return () => scroller.removeAttribute("data-bt-news");
@@ -113421,14 +113990,14 @@ function NewMessagePills({ sessionId, headRef, useSessions, useUi, useTurnClock 
     }, (0, import_react118.createElement)(CloseIcon))
   );
   const toLatest = () => {
-    const scroller = document.querySelector("[data-bt-scroll]");
-    const scope = scroller?.closest?.("[data-bt-center]") ?? scroller?.parentElement ?? document;
-    const back = scope?.querySelector?.("[data-bt-to-bottom]");
+    const scroller = document.querySelector(SEL_SCROLL);
+    const scope = scroller?.closest?.(SEL_CENTER) ?? scroller?.parentElement ?? document;
+    const back = scope?.querySelector?.(SEL_TO_BOTTOM);
     if (back) back.click();
     else scroller?.scrollTo({ top: scroller.scrollHeight, behavior: "smooth" });
   };
   const toDivider = () => {
-    const scroller = document.querySelector("[data-bt-scroll]");
+    const scroller = document.querySelector(SEL_SCROLL);
     if (scroller) newDividerIn(scroller)?.scrollIntoView({ block: "center", behavior: "smooth" });
   };
   return (0, import_react_dom21.createPortal)(
