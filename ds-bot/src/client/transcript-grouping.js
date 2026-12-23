@@ -1,7 +1,7 @@
 // Unified expandable `EventGroup`, `RelayEvent`, `MemoryEvent`, and `GroupReplies`
 // components shared by DM `SessionTranscript`, `ChatRows`, and `ToolCell`.
 // Re-exports pure compaction helpers from `./transcript-compaction.js`.
-import { createElement as h, Fragment, useEffect, useState } from 'react'
+import { createElement as h, Fragment, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { CellEmpty } from './cell-empty.js'
 import { ChangesCard } from './changes-card.js'
 import { goalEventText } from './goal-model.js'
@@ -324,6 +324,135 @@ export function RelayEvent({ reply, bot, room, sessionId, actions, latestPaused 
 const MAX_SETTLED_ROWS = 120
 export const settledRows = new Map()
 
+// Viewport-gated GroupReplies: browsers otherwise fetch every historical round's rows
+// at once when a room opens. Offscreen rounds keep a fixed placeholder and only fetch
+// and render once they come near, staying mounted afterward so scrolling back is instant.
+const GROUP_REPLIES_MARGIN = 600
+const GROUP_REPLIES_PLACEHOLDER_HEIGHT = 160
+const groupReplyScrollRoots = new WeakMap()
+const groupReplyObservers = new WeakMap()
+const groupReplyCheckQueue = new Set()
+let groupReplyCheckScheduled = false
+
+function groupReplyScrollRootOf(node) {
+  if (!node) return null
+  const cached = groupReplyScrollRoots.get(node)
+  if (cached !== undefined && cached.parent === node.parentElement) return cached.root
+  let root = null
+  if (typeof getComputedStyle === 'function') {
+    for (let at = node.parentElement; at; at = at.parentElement) {
+      if (/(auto|scroll)/.test(getComputedStyle(at).overflowY)) { root = at; break }
+    }
+  }
+  groupReplyScrollRoots.set(node, { root, parent: node.parentElement })
+  return root
+}
+
+function groupReplyWithinMargin(node, margin, rootRects) {
+  if (typeof node?.getBoundingClientRect !== 'function') return true
+  const rect = node.getBoundingClientRect()
+  const root = groupReplyScrollRootOf(node)
+  if (root) {
+    let bounds = rootRects?.get(root)
+    if (bounds === undefined) {
+      bounds = root.getBoundingClientRect()
+      rootRects?.set(root, bounds)
+    }
+    return rect.bottom >= bounds.top - margin && rect.top <= bounds.bottom + margin
+  }
+  const height = typeof window !== 'undefined' ? window.innerHeight : 0
+  return rect.bottom >= -margin && rect.top <= height + margin
+}
+
+function scheduleGroupReplyCheck(task) {
+  groupReplyCheckQueue.add(task)
+  if (groupReplyCheckScheduled) return
+  const run = () => {
+    groupReplyCheckScheduled = false
+    const tasks = [...groupReplyCheckQueue]
+    groupReplyCheckQueue.clear()
+    const rootRects = new Map()
+    for (const item of tasks) item(rootRects)
+  }
+  if (typeof requestAnimationFrame !== 'function') {
+    run()
+    return
+  }
+  groupReplyCheckScheduled = true
+  requestAnimationFrame(run)
+}
+
+function groupReplyObserveNear(node, margin, callback) {
+  const root = groupReplyScrollRootOf(node)
+  const key = root ?? (typeof document !== 'undefined' ? document : null)
+  if (key === null || typeof IntersectionObserver !== 'function') return () => {}
+  let entry = groupReplyObservers.get(key)
+  if (entry === undefined) {
+    const callbacks = new Map()
+    const observer = new IntersectionObserver((entries) => {
+      for (const item of entries) {
+        if (!item.isIntersecting) continue
+        const notify = callbacks.get(item.target)
+        if (!notify) continue
+        callbacks.delete(item.target)
+        observer.unobserve(item.target)
+        if (callbacks.size === 0) {
+          observer.disconnect()
+          groupReplyObservers.delete(key)
+        }
+        notify()
+      }
+    }, { root, rootMargin: `${margin}px 0px`, threshold: 0 })
+    entry = { observer, callbacks }
+    groupReplyObservers.set(key, entry)
+  }
+  entry.callbacks.set(node, callback)
+  entry.observer.observe(node)
+  return () => {
+    if (entry.callbacks.get(node) !== callback) return
+    entry.callbacks.delete(node)
+    entry.observer.unobserve(node)
+    if (entry.callbacks.size === 0) {
+      entry.observer.disconnect()
+      groupReplyObservers.delete(key)
+    }
+  }
+}
+
+function useGroupReplyNear() {
+  const ref = useRef(null)
+  // Without a layout engine (JSDOM, hidden documents) there is no viewport to gate on;
+  // DS Bot Desktop keeps its own virtualizer, so it never measures placeholders.
+  const [near, setNear] = useState(() => typeof IntersectionObserver !== 'function'
+    || typeof document === 'undefined'
+    || (document.documentElement?.clientHeight ?? 0) === 0
+    || document.documentElement?.dataset?.dsbDesktop !== undefined)
+  useLayoutEffect(() => {
+    if (near) return undefined
+    const node = ref.current
+    if (!node) return undefined
+    let cancelled = false
+    let unsubscribe = null
+    // Let the transcript settle its scroll position and parent layout effects before
+    // measuring, so a switch does not briefly fetch the old top of the room.
+    const task = (rootRects) => {
+      if (cancelled) return
+      if (groupReplyWithinMargin(node, GROUP_REPLIES_MARGIN, rootRects)) {
+        setNear(true)
+        return
+      }
+      unsubscribe = groupReplyObserveNear(node, GROUP_REPLIES_MARGIN, () => { if (!cancelled) setNear(true) })
+    }
+    scheduleGroupReplyCheck(task)
+    return () => {
+      cancelled = true
+      groupReplyCheckQueue.delete(task)
+      unsubscribe?.()
+    }
+  }, [near])
+  return [ref, near]
+}
+
 // One poller per (actions, room) while any unsettled relay row is mounted: the room's
 // progress is one request per tick regardless of how many rows wait on it. The entry
 // is dropped (and its timer cleared) as soon as the last row unsubscribes.
@@ -422,8 +551,18 @@ function groupRowsOnce(actions, sessionId, range, scopeKey = '') {
 export function GroupReplies({ sessionId, callId, done, content, roster, actions, useRoster, useUi, useWork, openFile, parts }) {
   const { GroupMessage, EarlierUser, Shimmer, workPhrase } = parts
   const [live, setLive] = useState({ replies: [], speaking: [] })
+  const resultText = done ? contentText(content) : ''
+  const range = done ? relayRange(resultText) : undefined
+  const preview = compressedRelayPreview(resultText)
+  const [recovered, setRecovered] = useState(null)
+  const rowsKey = range === undefined ? undefined : `${sessionId}:${range.from}:${range.to ?? ''}:${range.anchor ?? ''}`
+  const [view, setView] = useState(() => (rowsKey === undefined ? null : lruGet(settledRows, rowsKey) ?? null))
+  const [viewportRef, near] = useGroupReplyNear()
+  const quiet = near && view?.open === true && view.active !== true
+  const quietRevision = useRoster?.(value => (quiet ? value.revision : undefined))
+  const quietKey = quiet ? (quietRevision ?? roster.revision) : undefined
   useEffect(() => {
-    if (done) return undefined
+    if (done || !near) return undefined
     let disposed = false
     let seen = ''
     const receive = (result) => {
@@ -434,26 +573,17 @@ export function GroupReplies({ sessionId, callId, done, content, roster, actions
     }
     const unsubscribe = subscribeRoomProgress(actions, sessionId, receive)
     return () => { disposed = true; unsubscribe() }
-  }, [done, sessionId, callId])
-  const resultText = done ? contentText(content) : ''
-  const range = done ? relayRange(resultText) : undefined
-  const preview = compressedRelayPreview(resultText)
-  const [recovered, setRecovered] = useState(null)
+  }, [done, sessionId, callId, near])
   useEffect(() => {
-    if (preview === undefined) return undefined
+    if (!near || preview === undefined) return undefined
     let stop = false
     void actions.groupRelayReplies(sessionId, preview).then(replies => {
       if (!stop) setRecovered({ sessionId, preview, replies })
     })
     return () => { stop = true }
-  }, [sessionId, preview])
-  const rowsKey = range === undefined ? undefined : `${sessionId}:${range.from}:${range.to ?? ''}:${range.anchor ?? ''}`
-  const [view, setView] = useState(() => (rowsKey === undefined ? null : lruGet(settledRows, rowsKey) ?? null))
-  const quiet = view?.open === true && view.active !== true
-  const quietRevision = useRoster?.(value => (quiet ? value.revision : undefined))
-  const quietKey = quiet ? (quietRevision ?? roster.revision) : undefined
+  }, [sessionId, preview, near])
   useEffect(() => {
-    if (rowsKey === undefined) return undefined
+    if (!near || rowsKey === undefined) return undefined
     const known = lruGet(settledRows, rowsKey)
     if (known !== undefined) { setView(known); return undefined }
     let stop = false
@@ -493,7 +623,7 @@ export function GroupReplies({ sessionId, callId, done, content, roster, actions
       for (const req of pendingRows) req.release()
       pendingRows.clear()
     }
-  }, [rowsKey, quietKey])
+  }, [rowsKey, quietKey, near])
   let replies = live.replies
   let broken = false
   if (range !== undefined) {
@@ -512,6 +642,15 @@ export function GroupReplies({ sessionId, callId, done, content, roster, actions
     const entry = work.rooms?.[roster.roomsById[sessionId]?.id]?.find(item => item.botId === id)
     return entry ? [entry.tool, entry.tool ? workPhrase(entry) : '', entry.since, entry.switching === true] : []
   }))) ?? '[]')
+  if (!near) {
+    return h('div', { className: 'bt-group-replies', 'data-bt-group-replies-lazy': '' },
+      h('div', {
+        ref: viewportRef,
+        className: 'bt-group-replies-placeholder',
+        'aria-hidden': 'true',
+        style: { height: GROUP_REPLIES_PLACEHOLDER_HEIGHT },
+      }))
+  }
   if (replies.length === 0 && pending.length === 0) {
     return broken ? h('div', { className: 'bt-group-replies' }, h('div', { className: 'bt-event' }, t('The group replies could not be shown'))) : h(CellEmpty)
   }

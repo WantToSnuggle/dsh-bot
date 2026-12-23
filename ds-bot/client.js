@@ -80290,6 +80290,125 @@ function RelayEvent({ reply, bot, room: room2, sessionId, actions, latestPaused 
 }
 var MAX_SETTLED_ROWS = 120;
 var settledRows = /* @__PURE__ */ new Map();
+var GROUP_REPLIES_MARGIN = 600;
+var GROUP_REPLIES_PLACEHOLDER_HEIGHT = 160;
+var groupReplyScrollRoots = /* @__PURE__ */ new WeakMap();
+var groupReplyObservers = /* @__PURE__ */ new WeakMap();
+var groupReplyCheckQueue = /* @__PURE__ */ new Set();
+var groupReplyCheckScheduled = false;
+function groupReplyScrollRootOf(node) {
+  if (!node) return null;
+  const cached = groupReplyScrollRoots.get(node);
+  if (cached !== void 0 && cached.parent === node.parentElement) return cached.root;
+  let root = null;
+  if (typeof getComputedStyle === "function") {
+    for (let at3 = node.parentElement; at3; at3 = at3.parentElement) {
+      if (/(auto|scroll)/.test(getComputedStyle(at3).overflowY)) {
+        root = at3;
+        break;
+      }
+    }
+  }
+  groupReplyScrollRoots.set(node, { root, parent: node.parentElement });
+  return root;
+}
+function groupReplyWithinMargin(node, margin2, rootRects) {
+  if (typeof node?.getBoundingClientRect !== "function") return true;
+  const rect = node.getBoundingClientRect();
+  const root = groupReplyScrollRootOf(node);
+  if (root) {
+    let bounds = rootRects?.get(root);
+    if (bounds === void 0) {
+      bounds = root.getBoundingClientRect();
+      rootRects?.set(root, bounds);
+    }
+    return rect.bottom >= bounds.top - margin2 && rect.top <= bounds.bottom + margin2;
+  }
+  const height = typeof window !== "undefined" ? window.innerHeight : 0;
+  return rect.bottom >= -margin2 && rect.top <= height + margin2;
+}
+function scheduleGroupReplyCheck(task) {
+  groupReplyCheckQueue.add(task);
+  if (groupReplyCheckScheduled) return;
+  const run2 = () => {
+    groupReplyCheckScheduled = false;
+    const tasks = [...groupReplyCheckQueue];
+    groupReplyCheckQueue.clear();
+    const rootRects = /* @__PURE__ */ new Map();
+    for (const item of tasks) item(rootRects);
+  };
+  if (typeof requestAnimationFrame !== "function") {
+    run2();
+    return;
+  }
+  groupReplyCheckScheduled = true;
+  requestAnimationFrame(run2);
+}
+function groupReplyObserveNear(node, margin2, callback) {
+  const root = groupReplyScrollRootOf(node);
+  const key = root ?? (typeof document !== "undefined" ? document : null);
+  if (key === null || typeof IntersectionObserver !== "function") return () => {
+  };
+  let entry = groupReplyObservers.get(key);
+  if (entry === void 0) {
+    const callbacks = /* @__PURE__ */ new Map();
+    const observer2 = new IntersectionObserver((entries3) => {
+      for (const item of entries3) {
+        if (!item.isIntersecting) continue;
+        const notify2 = callbacks.get(item.target);
+        if (!notify2) continue;
+        callbacks.delete(item.target);
+        observer2.unobserve(item.target);
+        if (callbacks.size === 0) {
+          observer2.disconnect();
+          groupReplyObservers.delete(key);
+        }
+        notify2();
+      }
+    }, { root, rootMargin: `${margin2}px 0px`, threshold: 0 });
+    entry = { observer: observer2, callbacks };
+    groupReplyObservers.set(key, entry);
+  }
+  entry.callbacks.set(node, callback);
+  entry.observer.observe(node);
+  return () => {
+    if (entry.callbacks.get(node) !== callback) return;
+    entry.callbacks.delete(node);
+    entry.observer.unobserve(node);
+    if (entry.callbacks.size === 0) {
+      entry.observer.disconnect();
+      groupReplyObservers.delete(key);
+    }
+  };
+}
+function useGroupReplyNear() {
+  const ref = (0, import_react62.useRef)(null);
+  const [near, setNear] = (0, import_react62.useState)(() => typeof IntersectionObserver !== "function" || typeof document === "undefined" || (document.documentElement?.clientHeight ?? 0) === 0 || document.documentElement?.dataset?.dsbDesktop !== void 0);
+  (0, import_react62.useLayoutEffect)(() => {
+    if (near) return void 0;
+    const node = ref.current;
+    if (!node) return void 0;
+    let cancelled = false;
+    let unsubscribe = null;
+    const task = (rootRects) => {
+      if (cancelled) return;
+      if (groupReplyWithinMargin(node, GROUP_REPLIES_MARGIN, rootRects)) {
+        setNear(true);
+        return;
+      }
+      unsubscribe = groupReplyObserveNear(node, GROUP_REPLIES_MARGIN, () => {
+        if (!cancelled) setNear(true);
+      });
+    };
+    scheduleGroupReplyCheck(task);
+    return () => {
+      cancelled = true;
+      groupReplyCheckQueue.delete(task);
+      unsubscribe?.();
+    };
+  }, [near]);
+  return [ref, near];
+}
 var roomProgressPolls = /* @__PURE__ */ new WeakMap();
 function startRoomProgressPoll(actions, sessionId, poll) {
   poll.started = true;
@@ -80391,8 +80510,18 @@ function groupRowsOnce(actions, sessionId, range, scopeKey = "") {
 function GroupReplies({ sessionId, callId, done, content, roster, actions, useRoster, useUi, useWork, openFile, parts }) {
   const { GroupMessage: GroupMessage2, EarlierUser: EarlierUser2, Shimmer: Shimmer2, workPhrase: workPhrase2 } = parts;
   const [live2, setLive] = (0, import_react62.useState)({ replies: [], speaking: [] });
+  const resultText = done ? contentText(content) : "";
+  const range = done ? relayRange(resultText) : void 0;
+  const preview = compressedRelayPreview(resultText);
+  const [recovered, setRecovered] = (0, import_react62.useState)(null);
+  const rowsKey = range === void 0 ? void 0 : `${sessionId}:${range.from}:${range.to ?? ""}:${range.anchor ?? ""}`;
+  const [view, setView] = (0, import_react62.useState)(() => rowsKey === void 0 ? null : lruGet(settledRows, rowsKey) ?? null);
+  const [viewportRef, near] = useGroupReplyNear();
+  const quiet2 = near && view?.open === true && view.active !== true;
+  const quietRevision = useRoster?.((value) => quiet2 ? value.revision : void 0);
+  const quietKey = quiet2 ? quietRevision ?? roster.revision : void 0;
   (0, import_react62.useEffect)(() => {
-    if (done) return void 0;
+    if (done || !near) return void 0;
     let disposed = false;
     let seen = "";
     const receive = (result) => {
@@ -80409,13 +80538,9 @@ function GroupReplies({ sessionId, callId, done, content, roster, actions, useRo
       disposed = true;
       unsubscribe();
     };
-  }, [done, sessionId, callId]);
-  const resultText = done ? contentText(content) : "";
-  const range = done ? relayRange(resultText) : void 0;
-  const preview = compressedRelayPreview(resultText);
-  const [recovered, setRecovered] = (0, import_react62.useState)(null);
+  }, [done, sessionId, callId, near]);
   (0, import_react62.useEffect)(() => {
-    if (preview === void 0) return void 0;
+    if (!near || preview === void 0) return void 0;
     let stop = false;
     void actions.groupRelayReplies(sessionId, preview).then((replies2) => {
       if (!stop) setRecovered({ sessionId, preview, replies: replies2 });
@@ -80423,14 +80548,9 @@ function GroupReplies({ sessionId, callId, done, content, roster, actions, useRo
     return () => {
       stop = true;
     };
-  }, [sessionId, preview]);
-  const rowsKey = range === void 0 ? void 0 : `${sessionId}:${range.from}:${range.to ?? ""}:${range.anchor ?? ""}`;
-  const [view, setView] = (0, import_react62.useState)(() => rowsKey === void 0 ? null : lruGet(settledRows, rowsKey) ?? null);
-  const quiet2 = view?.open === true && view.active !== true;
-  const quietRevision = useRoster?.((value) => quiet2 ? value.revision : void 0);
-  const quietKey = quiet2 ? quietRevision ?? roster.revision : void 0;
+  }, [sessionId, preview, near]);
   (0, import_react62.useEffect)(() => {
-    if (rowsKey === void 0) return void 0;
+    if (!near || rowsKey === void 0) return void 0;
     const known = lruGet(settledRows, rowsKey);
     if (known !== void 0) {
       setView(known);
@@ -80476,7 +80596,7 @@ function GroupReplies({ sessionId, callId, done, content, roster, actions, useRo
       for (const req of pendingRows) req.release();
       pendingRows.clear();
     };
-  }, [rowsKey, quietKey]);
+  }, [rowsKey, quietKey, near]);
   let replies = live2.replies;
   let broken = false;
   if (range !== void 0) {
@@ -80495,6 +80615,18 @@ function GroupReplies({ sessionId, callId, done, content, roster, actions, useRo
     const entry = work.rooms?.[roster.roomsById[sessionId]?.id]?.find((item) => item.botId === id);
     return entry ? [entry.tool, entry.tool ? workPhrase2(entry) : "", entry.since, entry.switching === true] : [];
   }))) ?? "[]");
+  if (!near) {
+    return (0, import_react62.createElement)(
+      "div",
+      { className: "bt-group-replies", "data-bt-group-replies-lazy": "" },
+      (0, import_react62.createElement)("div", {
+        ref: viewportRef,
+        className: "bt-group-replies-placeholder",
+        "aria-hidden": "true",
+        style: { height: GROUP_REPLIES_PLACEHOLDER_HEIGHT }
+      })
+    );
+  }
   if (replies.length === 0 && pending.length === 0) {
     return broken ? (0, import_react62.createElement)("div", { className: "bt-group-replies" }, (0, import_react62.createElement)("div", { className: "bt-event" }, t("The group replies could not be shown"))) : (0, import_react62.createElement)(CellEmpty);
   }

@@ -33,9 +33,9 @@ const makeTeam = () => ({
 
 const flush = () => new Promise(resolve => setImmediate(resolve))
 
-function createHost(initialGlobals = []) {
+function createHost(initialGlobals = [], team = makeTeam()) {
   const home = mkdtempSync(join(tmpdir(), 'dsb-deferred-mcp-'))
-  writeFileSync(join(home, 'state.json'), JSON.stringify(makeTeam()))
+  writeFileSync(join(home, 'state.json'), JSON.stringify(team))
   const ctx = fakeContext()
   const emitToolsChange = () => {
     for (const fn of ctx.listeners.get('tools/change') ?? []) fn()
@@ -320,4 +320,53 @@ test('mcp_tools appends code-mode bindings for the loaded server and is a top-le
   assert.equal(isProgramTool(MCP_TOOLS_TOOL, 'script'), false)
   assert.equal(isProgramTool(MCP_TOOLS_TOOL, 'hybrid'), false)
   assert.equal(isProgramTool(MCP_TOOLS_TOOL, 'code-only'), true)
+})
+
+test('room Session uses the roomOwners path for deferred MCP masking and mcp_tools loading', async (t) => {
+  const rea = mcpNames('rea', DEFERRED_MCP_GROUP_MIN_TOOLS)
+  const small = mcpNames('mnemon', DEFERRED_MCP_GROUP_MIN_TOOLS - 1)
+  const roomSession = 'session-room-current'
+  const team = makeTeam()
+  team.rooms = {
+    'room-1': {
+      id: 'room-1', name: 'Ops', members: ['b1', 'b2'], admin: 'b1', mode: 'everyone',
+      sessionId: roomSession, sessions: {}, log: [],
+    },
+  }
+  const host = createHost([...rea, ...small], team)
+  t.after(host.stop)
+  await host.hide(roomSession, 'b1')
+
+  const roomNames = host.namesOf(roomSession)
+  assert.equal(roomNames.has('group_relay'), true, 'room relay stays available')
+  assert.equal(roomNames.has(MCP_TOOLS_TOOL), true, 'room Session receives the on-demand MCP loader')
+  assert.equal(roomNames.has('mcp__rea__t0'), false, 'heavy MCP tools are hidden in the room Session')
+  assert.equal(small.every(name => roomNames.has(name)), true, 'small MCP servers stay visible in the room Session')
+  assert.equal(rea.every(name => host.restrictedNames(roomSession).has(name)), true, 'every heavy tool is denied in the room Session')
+  assert.equal(host.restrictedNames(roomSession).has('group_relay'), false, 'room relay tool is not denied')
+
+  const guardBefore = host.ctx.guards
+    .map(guard => guard({ agent: host.agentOf(roomSession), name: rea[0] }))
+    .find(Boolean)
+  assert.match(guardBefore ?? '', /not loaded yet/)
+  assert.match(guardBefore ?? '', /"server":"rea"/)
+
+  const listed = await host.callTool(MCP_TOOLS_TOOL, {}, roomSession)
+  assert.match(listed, /rea \(24 tools/)
+  assert.match(listed, /\[deferred\]/)
+
+  const loaded = await host.callTool(MCP_TOOLS_TOOL, { server: 'rea' }, roomSession)
+  assert.match(loaded, /Enabled MCP server rea for this session \(24 tools\)/)
+  const loadedNames = host.namesOf(roomSession)
+  assert.equal(rea.every(name => loadedNames.has(name)), true, 'loading exposes the heavy server to the room Session')
+  assert.equal(loadedNames.has('group_relay'), true, 'loading keeps the room relay tool registered')
+  assert.equal(rea.some(name => host.namesOf('b1').has(name)), false, 'the room load does not expose tools to Bot chat Bots')
+
+  host.rt.reapplyToolMasks()
+  assert.equal(rea.every(name => host.namesOf(roomSession).has(name)), true, 'loaded room tools survive mask reapply')
+  assert.equal(rea.every(name => host.restrictedNames(roomSession).has(name)), false, 'loaded room tools are lifted from restrictions')
+  const guardAfter = host.ctx.guards
+    .map(guard => guard({ agent: host.agentOf(roomSession), name: rea[0] }))
+    .find(Boolean)
+  assert.equal(guardAfter, undefined, 'loaded room tools pass the guard')
 })

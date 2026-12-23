@@ -188,6 +188,7 @@ const until = async (check, ms = 3000) => {
 const hasShowView = (host, id) => host.scoped.some(entry => entry.sessionId === id && entry.name === 'show_view')
 const denied = (host, id) => host.restricted.some(entry => entry.sessionId === id && entry.deny.includes('ask_user_question'))
 const scopedNames = (host, id) => host.scoped.filter(entry => entry.sessionId === id).map(entry => entry.name)
+const ROOM_RELAY_TOOLS = ['mcp_tools', 'group_relay']
 
 test('a Bot assembly can omit sections and tools without per-Agent hooks', async (t) => {
   const host = start()
@@ -559,12 +560,12 @@ test('a Session ds-bot does not own sees none of the team tools', async (t) => {
   assert.equal(host.ctx.registeredTools.get('show_view').description, 'global')
 })
 
-test("a group's own Session is scoped to group_relay alone", async (t) => {
+test("a group's own Session is scoped to its relay tools", async (t) => {
   const host = start()
   t.after(host.stop)
   await host.call('state', {})
   await host.agentCreated('r1')
-  assert.deepEqual(scopedNames(host, 'r1'), ['group_relay'])
+  assert.deepEqual(scopedNames(host, 'r1'), ROOM_RELAY_TOOLS)
 })
 
 test("a Bot Session receives bot_recall alongside another plugin's global recall", async (t) => {
@@ -681,7 +682,7 @@ test('a deleted group loses its relay scope', async (t) => {
   t.after(host.stop)
   await host.call('state', {})
   await host.agentCreated('r1')
-  assert.deepEqual(scopedNames(host, 'r1'), ['group_relay'])
+  assert.deepEqual(scopedNames(host, 'r1'), ROOM_RELAY_TOOLS)
   assert.equal((await host.call('delete-room', { id: 'r1' })).ok, true)
   assert.deepEqual(scopedNames(host, 'r1'), [])
 })
@@ -768,8 +769,8 @@ test("a group Session the creation path missed is scoped at the step's assemble"
   // the scopes — the state a restart left the reporter's group in.
   const agent = host.agentOf('r1')
   const assembled = await assemble(host, agent, { tools: [{ name: 'read' }], sections: [] })
-  assert.deepEqual(scopedNames(host, 'r1'), ['group_relay'])
-  assert.deepEqual(assembled.tools.map(tool => tool.name), ['read', 'group_relay'])
+  assert.deepEqual(scopedNames(host, 'r1'), ROOM_RELAY_TOOLS)
+  assert.deepEqual(assembled.tools.map(tool => tool.name), ['read', ...ROOM_RELAY_TOOLS])
 })
 
 test("a Bot's own Session the creation path missed gets the whole scope at the assemble", async (t) => {
@@ -814,27 +815,27 @@ test('a Session the load itself scoped still gets its tools into the step\'s lis
   const host = start(TEAM, {}, [], { live: ['r1'] })
   t.after(host.stop)
   const assembled = await assemble(host, host.agentOf('r1'), { tools: [{ name: 'read' }], sections: [] })
-  assert.deepEqual(scopedNames(host, 'r1'), ['group_relay'])
-  assert.deepEqual(assembled.tools.map(tool => tool.name), ['read', 'group_relay'])
+  assert.deepEqual(scopedNames(host, 'r1'), ROOM_RELAY_TOOLS)
+  assert.deepEqual(assembled.tools.map(tool => tool.name), ['read', ...ROOM_RELAY_TOOLS])
 })
 
-test('a hybrid group Session keeps run_code and receives its native relay schema', async (t) => {
+test('a hybrid group Session keeps run_code and receives its native relay schemas', async (t) => {
   const host = start()
   t.after(host.stop)
   await host.call('state', {})
   const assembled = await assemble(host, host.agentOf('r1'), { tools: [{ name: 'read' }, { name: 'run_code' }], sections: [] })
-  assert.deepEqual(assembled.tools.map(tool => tool.name), ['read', 'run_code', 'group_relay'])
+  assert.deepEqual(assembled.tools.map(tool => tool.name), ['read', 'run_code', ...ROOM_RELAY_TOOLS])
 })
 
-test('a PTC group Session gets its relay scoped but keeps run_code alone in the list', async (t) => {
+test('a PTC group Session gets its relay tools scoped but keeps run_code alone in the list', async (t) => {
   // A group made under the PTC preset relays through run_code; adding the scoped
-  // group_relay to the list would make the hook pick the call it cannot declare.
+  // relay tools to the list would make the hook pick calls it cannot declare.
   const host = start()
   t.after(host.stop)
   const agent = host.agentOf('r1')
   const assembly = { tools: [{ name: 'run_code' }], sections: [] }
   assert.equal(await assemble(host, agent, assembly), assembly)
-  assert.deepEqual(scopedNames(host, 'r1'), ['group_relay'])
+  assert.deepEqual(scopedNames(host, 'r1'), ROOM_RELAY_TOOLS)
 })
 
 test('a same-named global in the list is replaced by the scoped schema', async (t) => {
@@ -854,7 +855,7 @@ test('the assemble adds the recovered names once, not on every step', async (t) 
   t.after(host.stop)
   const agent = host.agentOf('r1')
   const first = await assemble(host, agent, { tools: [{ name: 'read' }], sections: [] })
-  assert.deepEqual(first.tools.map(tool => tool.name), ['read', 'group_relay'])
+  assert.deepEqual(first.tools.map(tool => tool.name), ['read', ...ROOM_RELAY_TOOLS])
   const second = { tools: [{ name: 'read' }], sections: [] }
   assert.equal(await assemble(host, agent, second), second)
 })

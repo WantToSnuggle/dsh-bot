@@ -2606,8 +2606,10 @@ export function install(rt) {
             const toDeny = fresh.filter(name => !denied.has(name) && TASK_HIDDEN_GLOBAL_TOOLS.includes(name))
             addIncrementalDenials(agent, toDeny, (held.taskGlobalLifts ??= []), denied)
           }
-          if (!maskingDeferredMcps.has(agent) && held.tools === true && !held.relay && held.local !== true
-            && rt.isBotSession(id) && typeof agent.ctx?.tools?.restrict === 'function') {
+          if (!maskingDeferredMcps.has(agent) && held.tools === true && held.local !== true
+            && (rt.isBotSession(id) || isRoomRelaySession(id))
+            && rt.isLocalAgentSession?.(id) !== true
+            && typeof agent.ctx?.tools?.restrict === 'function') {
             for (const [server, names] of nextGroups) {
               if (held.deferredActive?.has(server) === true) continue
               if (previousGroups?.has(server) === true) continue
@@ -2798,6 +2800,7 @@ export function install(rt) {
     held.retryTimer.unref?.()
   }
 
+  const isRelayTool = (name) => name === RELAY_ONLY_TOOL || name === MCP_TOOLS_TOOL
   const registerless = new WeakSet()
   const shareBotTools = (agent) => {
     if (isAgentInactive(agent)) return
@@ -2833,7 +2836,7 @@ export function install(rt) {
           }
         }
         for (const def of [...rt.teamTools, ...(localBot ? (rt.localAgentTools ?? []) : [])]) {
-          if (relayOnly && def.name !== 'group_relay') continue
+          if (relayOnly && !isRelayTool(def.name)) continue
           if (!relayOnly && hiddenScoped.has(def.name)) continue
           const deniedByPlugin = !relayOnly && scopedDenied.has(def.name)
           const deniedByConnector = !relayOnly && connectorDenied(def.name)
@@ -2862,7 +2865,7 @@ export function install(rt) {
             rt.warn('ds-bot: team tool %s not added to %s: %s', def.name, id, error)
           }
         }
-        if ([...rt.teamTools, ...(localBot ? (rt.localAgentTools ?? []) : [])].some(def => (!relayOnly || def.name === 'group_relay') && (relayOnly || !hiddenScoped.has(def.name)) && !scopedDenied.has(def.name) && (relayOnly || !connectorDenied(def.name)) && !held.added?.has(def.name) && !held.foreign?.has(def.name))) {
+        if ([...rt.teamTools, ...(localBot ? (rt.localAgentTools ?? []) : [])].some(def => (!relayOnly || isRelayTool(def.name)) && (relayOnly || !hiddenScoped.has(def.name)) && !scopedDenied.has(def.name) && (relayOnly || !connectorDenied(def.name)) && !held.added?.has(def.name) && !held.foreign?.has(def.name))) {
           retryBotTools(agent, held)
         } else {
           clearTimeout(held.retryTimer)
@@ -2882,7 +2885,7 @@ export function install(rt) {
       const failed = []
       const registered = []
       for (const def of [...rt.teamTools, ...(localBot ? (rt.localAgentTools ?? []) : [])]) {
-        if (relayOnly && def.name !== 'group_relay') continue
+        if (relayOnly && !isRelayTool(def.name)) continue
         if (!relayOnly && hiddenScoped.has(def.name)) continue
         const deniedByPlugin = !relayOnly && scopedDenied.has(def.name)
         const deniedByConnector = !relayOnly && connectorDenied(def.name)
@@ -3348,7 +3351,7 @@ export function install(rt) {
   const maskDeferredMcpTools = (agent, held, servedReader) => {
     if (maskingDeferredMcps.has(agent)) return false
     const id = agent.session?.id
-    const activeMask = rt.isBotSession(id) && held.tools === true && !held.relay
+    const activeMask = (rt.isBotSession(id) || isRoomRelaySession(id)) && held.tools === true
       && held.local !== true
       && rt.isLocalAgentSession?.(id) !== true
       && typeof agent.ctx?.tools?.restrict === 'function'
@@ -3621,11 +3624,12 @@ export function install(rt) {
         ;(held.nonToolDisposers ??= []).push(...shadows)
         scoped.set(id, held)
       }
-      if (agent === undefined || !rt.isBotSession(id)) return
+      const botSession = rt.isBotSession(id)
+      if (agent === undefined || (!botSession && !isRoomRelaySession(id))) return
       const held = scoped.get(id) ?? { relay: false, tools: false, hiddenChecked: false, hiddenDenied: new Set(), hiddenPending: new Set(), disposers: [], unlisted: new Set() }
       held.agent = agent
       scoped.set(id, held)
-      shadowHiddenContexts(agent, held)
+      if (botSession) shadowHiddenContexts(agent, held)
       applyAgentMasks(agent, held, { isolateErrors: false })
     })
   }
@@ -3656,26 +3660,33 @@ export function install(rt) {
     scheduleReapplyToolMasks()
   })
   ctx.tools.guard((exec) => {
-    if (!rt.isBotSession(exec.agent?.id)) return undefined
-    if (exec.name === BLOCKING_QUESTION_TOOL) return `Bots cannot use ${BLOCKING_QUESTION_TOOL}. Ask with ask_user in your own chat, or ask in your reply.`
-    const botId = rt.selfOf(exec.agent?.id)
-    if (botId && rt.isPluginToolBlockedForBot?.(botId, exec.name)) {
-      return `Tool "${exec.name}" is disabled for this Bot by the current plugin configuration.`
+    const agentId = exec.agent?.id
+    const sessionId = exec.agent?.session?.id ?? agentId
+    const botSession = rt.isBotSession(agentId) || rt.isBotSession(sessionId)
+    if (!botSession && !isRoomRelaySession(sessionId) && !isRoomRelaySession(agentId)) return undefined
+    if (botSession) {
+      if (exec.name === BLOCKING_QUESTION_TOOL) return `Bots cannot use ${BLOCKING_QUESTION_TOOL}. Ask with ask_user in your own chat, or ask in your reply.`
+      const botId = rt.selfOf(agentId)
+      if (botId && rt.isPluginToolBlockedForBot?.(botId, exec.name)) {
+        return `Tool "${exec.name}" is disabled for this Bot by the current plugin configuration.`
+      }
+      // Defense in depth for connector switches (#2553): the mask in
+      // maskConnectorTools needs tool enumeration, which a PTC-rooted or
+      // mid-swap host cannot always give — this guard denies execution even when
+      // the schema never left the model's list.
+      if (botId && isConnectorDeniedTool(botId, exec.name)) {
+        return `Tool "${exec.name}" is disabled for this Bot: its connector is switched off in DS Bot settings.`
+      }
     }
-    // Defense in depth for connector switches (#2553): the mask in
-    // maskConnectorTools needs tool enumeration, which a PTC-rooted or
-    // mid-swap host cannot always give — this guard denies execution even when
-    // the schema never left the model's list.
-    if (botId && isConnectorDeniedTool(botId, exec.name)) {
-      return `Tool "${exec.name}" is disabled for this Bot: its connector is switched off in DS Bot settings.`
-    }
-    if (scoped.get(exec.agent?.id)?.deferredDenied?.has(exec.name) === true) {
+    const held = scoped.get(sessionId) ?? scoped.get(agentId)
+    if (held?.deferredDenied?.has(exec.name) === true) {
       const server = parseMcpToolName(exec.name)?.server
       return server === undefined
         ? `Tool "${exec.name}" is not loaded yet. Call ${MCP_TOOLS_TOOL} first; its tools become available from the next step.`
         : `Tool "${exec.name}" is not loaded yet. Call ${MCP_TOOLS_TOOL} with {"server":"${server}"} first; its tools become available from the next step.`
     }
-    if (rt.taskOwners?.has(exec.agent?.id)) {
+    if (!botSession) return undefined
+    if (rt.taskOwners?.has(agentId)) {
       if (exec.name === 'browser_handoff') return 'Background tasks cannot hand the browser to the user. Report back to your own chat so it can ask the user to take over.'
       if (exec.name === 'plugin_manager') return 'Background tasks cannot manage plugins. Report back to your own chat so it can ask the user.'
       if (SCHEDULE_TARGET_TOOLS.includes(exec.name) || exec.name === 'group_schedule_create' || exec.name === 'schedule_script') return 'Background tasks cannot create or change schedules on a temporary task session. Report back to your own chat so it can manage schedules there.'
@@ -4831,7 +4842,7 @@ export function install(rt) {
       await rt.load()
       flushPendingToolMasks()
       const sessionId = exec.agent?.session?.id ?? exec.agent?.id
-      if (!rt.isBotSession(sessionId)) return `Only Bots on the team can use ${MCP_TOOLS_TOOL}.`
+      if (!rt.isBotSession(sessionId) && !isRoomRelaySession(sessionId)) return `Only Bots on the team can use ${MCP_TOOLS_TOOL}.`
       if (rt.isLocalAgentSession?.(sessionId) === true) return `${MCP_TOOLS_TOOL} is only for DSH model Bots; local CLI Bots keep their own tool set.`
       const agent = exec.agent ?? scoped.get(sessionId)?.agent
       if (agent === undefined) return `${MCP_TOOLS_TOOL} needs an active Agent in this Bot session.`
