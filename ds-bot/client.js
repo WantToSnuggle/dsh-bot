@@ -51801,7 +51801,8 @@ var AGENT_BADGES = {
   "mistral-vibe": ["MV", "orange"],
   "junie": ["JN", "green"],
   "iflow": ["IF", "cyan"],
-  "doubao-cli": ["DB", "blue"]
+  "doubao-cli": ["DB", "blue"],
+  "trae-cli": ["TR", "red"]
 };
 var CUSTOM = ["AC", "rose"];
 var logoOf = (engine) => {

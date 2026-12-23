@@ -723,7 +723,7 @@ function classifySignIn(error, stdout, stderr, check) {
   const fromJson = parseJsonSignIn(stdout)
   if (fromJson !== null) return fromJson
   const text = `${stdout ?? ''}${stderr ?? ''}`
-  if (/not (?:logged|signed) in|not authenticated|unauthenticated|partially authenticated|no (?:active )?(?:account|credentials|token)|please (?:log ?in|sign ?in|authenticate)|未(?:登录|认证|通过验证)|尚未登录|没有登录|登录(?:状态)?(?:已)?(?:过期|失效)|登录失败|请(?:先)?(?:运行\s*)?(?:doubao\s+)?login/iu.test(text)) {
+  if (/not (?:logged|signed) in|not authenticated|unauthenticated|partially authenticated|no (?:active )?(?:account|credentials|token)|please (?:log ?in|sign ?in|authenticate)|未(?:登录|认证|通过验证)|尚未登录|没有登录|没有本地\s*TRAE\s*登录|登录(?:状态)?(?:已)?(?:过期|失效)|登录失败|请(?:先)?(?:运行\s*)?(?:doubao\s+)?login/iu.test(text)) {
     return false
   }
   if (/(?:logged|signed) in|登录成功|已(?:经)?登录|已通过验证/iu.test(text) || /^authenticated(?:\s|$|[:.,])/imu.test(text)) {

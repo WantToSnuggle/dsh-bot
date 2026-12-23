@@ -16,7 +16,7 @@ import { CodexEngine, unwrapShellCommand } from '../src/host/local-agents/codex.
 import { JsonRpcPeer, wireProcess } from '../src/host/local-agents/jsonrpc.js'
 import { ClaudeEngine } from '../src/host/local-agents/claude.js'
 import { LoopbackMcp, flattenSchema } from '../src/host/local-agents/mcp.js'
-import { cleanEnv, refreshSearchDirs } from '../src/host/local-agents/discover.js'
+import { cleanEnv, findEngineExecutable, refreshSearchDirs } from '../src/host/local-agents/discover.js'
 import { ENGINES, validateCustom, isLocalAgentRoute, cliMode, acpMode, sortEfforts, isMetaToolCall, localTeamCall } from '../src/host/local-agents/engines.js'
 import { install as installLocalAgents } from '../src/host/local-agents/index.js'
 import { AGENT_BADGES, agentAvatar, badgeOf, isLocalRoute } from '../src/client/agent-routes.js'
@@ -1226,6 +1226,26 @@ test('Doubao CLI maps permission presets onto its advertised ACP modes', () => {
   assert.equal(acpMode('read-only', advertised, spec.modes), 'plan')
   assert.equal(acpMode('workspace-write', advertised, spec.modes), 'auto')
   assert.equal(acpMode('danger-full-access', advertised, spec.modes), 'bypass_permissions')
+})
+
+test('Trae CLI exposes both wrapper commands and probes login status', () => {
+  const spec = ENGINES['local-trae-cli']
+  assert.equal(spec.name, 'Trae CLI')
+  assert.equal(spec.kind, 'acp')
+  assert.equal(spec.command, 'traecli')
+  assert.deepEqual(spec.commands, ['traecli', 'trae-cli'])
+  assert.deepEqual(spec.args, ['acp', 'serve'])
+  assert.deepEqual(spec.version, ['--version'])
+  assert.equal(spec.signIn, 'traecli login')
+  assert.deepEqual(spec.signedIn, { args: ['login', 'status'] })
+  assert.equal(spec.modes, undefined)
+  const seen = []
+  const path = findEngineExecutable(spec, command => {
+    seen.push(command)
+    return command === 'trae-cli' ? '/opt/trae/bin/trae-cli' : undefined
+  })
+  assert.equal(path, '/opt/trae/bin/trae-cli')
+  assert.deepEqual(seen, ['traecli', 'trae-cli'])
 })
 
 test('ACP selects full_access only for the full-access preset', () => {

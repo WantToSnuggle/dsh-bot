@@ -205,6 +205,12 @@ const CLIS = {
       'danger-full-access': ['bypass_permissions'],
     },
   },
+  // Trae CLI installs both `traecli` and `trae-cli` wrappers; `login status`
+  // exits 1 and prints "没有本地 TRAE 登录。" when signed out.
+  'trae-cli': {
+    name: 'Trae CLI', kind: 'acp', command: 'traecli', commands: ['traecli', 'trae-cli'], args: ['acp', 'serve'], version: ['--version'], signIn: 'traecli login',
+    signedIn: { args: ['login', 'status'] },
+  },
 }
 
 // route -> engine, e.g. 'local-codex-cli'. `id` is the CLI's name without the prefix.

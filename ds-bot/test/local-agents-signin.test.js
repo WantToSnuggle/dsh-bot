@@ -800,6 +800,22 @@ test('probeSignIn reads Doubao CLI Chinese auth status lines', async (t) => {
   assert.equal(await probeSignIn(expired, check), false)
 })
 
+test('probeSignIn recognizes Trae CLI logged-out status output', async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'dsb-trae-signin-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const file = join(root, 'trae-out.mjs')
+  writeFileSync(file, '#!/usr/bin/env node\nconsole.error("没有本地 TRAE 登录。"); process.exit(1)\n')
+  chmodSync(file, 0o755)
+  let executable = file
+  if (process.platform === 'win32') {
+    executable = `${file}.cmd`
+    writeFileSync(executable, `@ECHO off\r\n"${process.execPath}" "${file}" %*\r\n`)
+  }
+  const check = ENGINES['local-trae-cli'].signedIn
+  assert.deepEqual(check, { args: ['login', 'status'] })
+  assert.equal(await probeSignIn(executable, check), false)
+})
+
 test('Devin CLI falls back to credentials.toml on status timeout, while explicit logout still wins', async (t) => {
   const { signedIn } = ENGINES['local-devin-cli']
   const root = mkdtempSync(join(tmpdir(), 'dsb-devin-signin-'))

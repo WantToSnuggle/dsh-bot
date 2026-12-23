@@ -57,6 +57,7 @@ export const AGENT_BADGES = {
   'junie': ['JN', 'green'],
   'iflow': ['IF', 'cyan'],
   'doubao-cli': ['DB', 'blue'],
+  'trae-cli': ['TR', 'red'],
 }
 const CUSTOM = ['AC', 'rose']
 
