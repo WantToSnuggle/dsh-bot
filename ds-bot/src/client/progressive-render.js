@@ -10,6 +10,8 @@ export const PROGRESSIVE_VIEWPORT_MARGIN = 640
 export const PROGRESSIVE_MOUNT_HOLD_MS = 120
 export const PROGRESSIVE_TARGET_TIMEOUT_MS = 3000
 export const PROGRESSIVE_SKELETON_MAX_HEIGHT = 1200
+const PROGRESSIVE_SLOW_FRAME_MS = 80
+const PROGRESSIVE_SLOW_BATCH_MS = 16
 
 const EMPTY_TURN_SET = new Set()
 const selectRoomShow = () => 'show'
@@ -256,8 +258,11 @@ export function createProgressiveController({
   let fallback = false
   let jump = null
   let jumpPending = false
+  let jumpHoldUntil = 0
   let mountHoldUntil = 0
   let batchCancel = null
+  let queuedTurn = null
+  let slowFrame = false
   let restoreTimer = null
   let pendingSnap = null
   let scrollAttached = false
@@ -309,6 +314,7 @@ export function createProgressiveController({
     }
   }
   const cancelBatch = () => {
+    queuedTurn = null
     if (batchCancel) {
       const cancel = batchCancel
       batchCancel = null
@@ -339,13 +345,16 @@ export function createProgressiveController({
     latestTurn = null
     plan = null
     fallback = false
+    jumpHoldUntil = 0
     mountHoldUntil = 0
+    slowFrame = false
   }
   const resetAll = () => {
     resetProgress()
     stopRetry()
     jump = null
     jumpPending = false
+    jumpHoldUntil = 0
     opening = null
     state = EMPTY_PROGRESSIVE
     source.set(state)
@@ -417,7 +426,8 @@ export function createProgressiveController({
         if (bounds && typeof element.getBoundingClientRect === 'function') {
           try {
             const rect = element.getBoundingClientRect()
-            visible = rect.bottom >= top && rect.top <= bottom
+            const boxed = typeof rect.width !== 'number' || typeof rect.height !== 'number' || rect.width > 0 || rect.height > 0
+            visible = boxed && rect.bottom >= top && rect.top <= bottom
           } catch { visible = true }
         }
         if (visible) result.set(turn, order)
@@ -456,7 +466,8 @@ export function createProgressiveController({
         for (const element of flowElements()) {
           if (typeof element.getBoundingClientRect !== 'function') continue
           const rect = element.getBoundingClientRect()
-          if (rect.bottom > bounds.top + 1) {
+          const boxed = typeof rect.width !== 'number' || typeof rect.height !== 'number' || rect.width > 0 || rect.height > 0
+          if (boxed && rect.bottom > bounds.top + 1) {
             anchor = { element, top: rect.top }
             break
           }
@@ -524,7 +535,11 @@ export function createProgressiveController({
 
   const runBatch = () => {
     if (!started || !state.active || !state.ready || fallback || !plan) return
-    const next = selectNextTurn()
+    const queued = queuedTurn
+    queuedTurn = null
+    const next = Number.isInteger(queued) && pendingTurns.has(queued) && !activeTurns.has(queued)
+      ? queued
+      : selectNextTurn()
     if (!Number.isInteger(next)) {
       syncScheduler()
       return
@@ -537,23 +552,25 @@ export function createProgressiveController({
     queueRestore(snap)
     syncScheduler()
   }
-  const scheduleBatch = () => {
+  const scheduleBatch = (candidate) => {
     if (batchCancel || !started) return
+    queuedTurn = Number.isInteger(candidate) ? candidate : null
     let cancelled = false
     let rafId = null
     let timerId = null
+    const scheduledAt = now()
     const fire = () => {
       if (cancelled) return
       batchCancel = null
       runBatch()
     }
-    const queueTimer = () => {
+    const queueTimer = (delay = 0) => {
       if (typeof setTimer !== 'function') return
       timerId = setTimer(() => {
         timerId = null
         if (cancelled) return
         fire()
-      }, 0)
+      }, delay)
     }
     batchCancel = () => {
       cancelled = true
@@ -562,11 +579,14 @@ export function createProgressiveController({
       }
       if (timerId !== null && timerId !== undefined) clearTimer(timerId)
     }
-    if (typeof raf === 'function') {
+    if (slowFrame) {
+      queueTimer(PROGRESSIVE_SLOW_BATCH_MS)
+    } else if (typeof raf === 'function') {
       try {
         rafId = raf(() => {
           rafId = null
           if (cancelled) return
+          if (now() - scheduledAt >= PROGRESSIVE_SLOW_FRAME_MS) slowFrame = true
           queueTimer()
         })
       } catch {
@@ -581,16 +601,20 @@ export function createProgressiveController({
     if (!state.active || !state.ready || fallback) {
       cancelBatch()
       syncScrollListener(false)
+      slowFrame = false
       return
     }
     const hasPending = pendingTurns.size > 0
     if (!hasPending) {
       cancelBatch()
       syncScrollListener(false)
+      slowFrame = false
       return
     }
     syncScrollListener(true)
-    if (selectNextTurn() !== null) scheduleBatch()
+    if (batchCancel) return
+    const next = selectNextTurn()
+    if (next !== null) scheduleBatch(next)
     else cancelBatch()
   }
 
@@ -631,6 +655,7 @@ export function createProgressiveController({
       resetProgress()
       jump = null
       jumpPending = false
+      jumpHoldUntil = 0
       state = {
         active: true,
         sessionId: activeMain,
@@ -651,7 +676,8 @@ export function createProgressiveController({
       try { snapshot = target.getSnapshot() } catch { snapshot = undefined }
     }
     const nextPlan = snapshot === undefined || snapshot === null ? null : progressivePlan(snapshot, keep)
-    if (nextPlan === null) {
+    const emptyPending = nextPlan !== null && nextPlan.turns.length === 0 && latestTurn === null
+    if (nextPlan === null || emptyPending) {
       if (now() < readyDeadline) {
         fallback = false
         publishState()
@@ -690,9 +716,9 @@ export function createProgressiveController({
     }
     const maxTurn = nextPlan.turns.length > 0 ? nextPlan.turns[nextPlan.turns.length - 1] : null
     latestTurn = maxTurn
-    if (wasReady && maxTurn !== null && (previousLatest === null || maxTurn > previousLatest)) {
+    if (wasReady && maxTurn !== null && previousLatest !== null && maxTurn > previousLatest) {
       for (const turn of nextPlan.turns) {
-        if (!knownTurns.has(turn) && turn > (previousLatest === null ? -Infinity : previousLatest)) {
+        if (!knownTurns.has(turn) && turn > previousLatest) {
           activeTurns.add(turn)
           pendingTurns.delete(turn)
         }
@@ -724,7 +750,6 @@ export function createProgressiveController({
     }
     knownTurns = planTurns
     fallback = false
-    mountHoldUntil = 0
     state = {
       active: true,
       sessionId: activeMain,
@@ -761,12 +786,14 @@ export function createProgressiveController({
     if (!nextJump) {
       jump = null
       jumpPending = false
+      jumpHoldUntil = 0
       return
     }
     const turn = Number.isInteger(nextJump.turn) ? nextJump.turn : undefined
     const messageId = typeof nextJump.messageId === 'string' && nextJump.messageId !== '' ? nextJump.messageId : undefined
     jump = { sessionId, ...(turn !== undefined ? { turn } : {}), ...(messageId !== undefined ? { messageId } : {}) }
     jumpPending = messageId !== undefined && turn === undefined
+    jumpHoldUntil = jumpPending && mountHoldMs > 0 ? now() + mountHoldMs : 0
   }
 
   const begin = (sessionId, nextJump) => {
@@ -810,6 +837,7 @@ export function createProgressiveController({
   const finishJump = () => {
     if (!jumpPending && jump === null) return
     jumpPending = false
+    jumpHoldUntil = 0
     jump = null
     syncScheduler()
   }
@@ -823,8 +851,8 @@ export function createProgressiveController({
     if (sessionId !== undefined && sessionId !== null && state.sessionId !== sessionId && state.roomId !== sessionId) return false
     if (fallback) return false
     if (!state.ready) return true
-    if (jumpPending) return true
     if (pendingTurns.size > 0 && recentTurns.some(turn => pendingTurns.has(turn) && !activeTurns.has(turn))) return true
+    if (jumpPending && now() < jumpHoldUntil) return true
     return mountHoldUntil > now()
   }
 

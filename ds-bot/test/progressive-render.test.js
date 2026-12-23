@@ -13,7 +13,7 @@ import {
   ProgressiveSkeleton,
 } from '../src/client/progressive-render.js'
 import { createRoomHistoryController, roomHistoryPlan } from '../src/client/room-history.js'
-import { findMessageRow } from '../src/client/message-jump.js'
+import { findMessageRow, jumpToMessageThroughHistory, messageJumpTarget } from '../src/client/message-jump.js'
 import { createSource } from '../src/client/sources.js'
 
 const PLUGIN = dirname(dirname(fileURLToPath(import.meta.url)))
@@ -112,6 +112,7 @@ const setupController = (t, {
   turns = [1, 2, 3, 4, 5, 6, 7, 8],
   expanded = false,
   snapshot = null,
+  emptyTarget = false,
   roomHistoryState = null,
   viewportMargin = 40,
   mountHoldMs = 120,
@@ -158,7 +159,7 @@ const setupController = (t, {
   const roster = createSource(rooms)
   const sessions = createSource({})
   const surface = createSource({ mode: 'bot' })
-  const target1 = createSource(snapshot ?? snapshotOf(turns))
+  const target1 = createSource(emptyTarget ? null : (snapshot ?? snapshotOf(turns)))
   const target2 = createSource(snapshotOf([1, 2]))
   const plan = roomHistoryPlan(target1.getSnapshot())
   const roomHistory = createSource(roomHistoryState ?? {
@@ -334,6 +335,28 @@ test('framework becomes ready before content; batches fill newest to oldest with
   assert.deepEqual([...read().activeTurns].sort((a, b) => a - b), [4, 5, 6, 7, 8])
   assert.equal(read().expanded, false)
   assert.equal(progressiveDecision(read(), 'room-1', node(1), 'assistant'), 'hide')
+  assert.equal(env.clock.frames.size, 0)
+  assert.equal(env.clock.timers.size, 0)
+  assert.equal(env.scrollListeners(), 0)
+})
+
+test('slow rAF switches remaining batches to timer pacing without changing order', (t) => {
+  const env = setupController(t)
+  const read = () => env.controller.source.getSnapshot()
+  env.clock.advance(200)
+  assert.equal(env.clock.flushFrame(), true)
+  assert.equal(env.clock.flushTimers() >= 1, true)
+  assert.deepEqual([...read().activeTurns], [8])
+  assert.equal(env.clock.frames.size, 0)
+  const order = [8]
+  for (let i = 0; i < 4; i += 1) {
+    assert.equal(env.clock.timers.size, 1)
+    env.clock.advance(16)
+    const active = [...read().activeTurns]
+    order.push(active[active.length - 1])
+  }
+  assert.deepEqual(order, [8, 7, 6, 5, 4])
+  assert.equal(read().pendingCount, 0)
   assert.equal(env.clock.frames.size, 0)
   assert.equal(env.clock.timers.size, 0)
   assert.equal(env.scrollListeners(), 0)
@@ -555,4 +578,326 @@ test('mountPending holds messageId-only fold decisions until recent turns mount,
   pendingMount2 = false
   for (let i = 0; i < 10; i += 1) clock2.advance(30)
   assert.equal(controller2.source.getSnapshot().expanded, true)
+})
+
+test('empty snapshot waits for data, then shows skeleton and batches recent turns', (t) => {
+  const env = setupController(t, { turns: [1, 2, 3, 4, 5, 6, 7, 8], emptyTarget: true, targetTimeoutMs: 500 })
+  const read = () => env.controller.source.getSnapshot()
+  assert.equal(read().active, true)
+  assert.equal(read().ready, false)
+  assert.equal(read().activeTurns.size, 0)
+  assert.equal(read().pendingCount, 0)
+  assert.equal(progressiveDecision(read(), 'room-1', node(8), 'assistant'), 'skeleton')
+  assert.equal(env.clock.frames.size, 0)
+
+  env.target1.set(snapshotOf([1, 2, 3, 4, 5, 6, 7, 8]))
+  assert.equal(read().ready, true)
+  assert.equal(read().fallback, false)
+  assert.equal(read().activeTurns.size, 0, 'first real snapshot must not activate everything')
+  assert.equal(read().pendingCount, 5)
+  assert.equal(progressiveDecision(read(), 'room-1', node(8), 'assistant'), 'skeleton')
+  assert.equal(progressiveDecision(read(), 'room-1', node(3), 'assistant'), 'hide')
+  const order = []
+  while (read().pendingCount > 0) {
+    env.clock.stepBatch()
+    const active = [...read().activeTurns]
+    order.push(active[active.length - 1])
+  }
+  assert.deepEqual(order, [8, 7, 6, 5, 4])
+  assert.deepEqual([...read().activeTurns].sort((a, b) => a - b), [4, 5, 6, 7, 8])
+})
+
+test('empty snapshot falls back after the target timeout and still batches once data arrives', (t) => {
+  const env = setupController(t, { turns: [1, 2, 3, 4, 5, 6, 7, 8], emptyTarget: true, targetTimeoutMs: 500 })
+  const read = () => env.controller.source.getSnapshot()
+  env.clock.advance(500)
+  assert.equal(read().ready, true)
+  assert.equal(read().fallback, true)
+  assert.equal(progressiveDecision(read(), 'room-1', node(8), 'assistant'), 'show')
+  assert.equal(env.controller.isPending('room-1'), false)
+
+  env.target1.set(snapshotOf([1, 2, 3, 4, 5, 6, 7, 8]))
+  assert.equal(read().ready, true)
+  assert.equal(read().fallback, false)
+  assert.equal(read().activeTurns.size, 0)
+  assert.equal(read().pendingCount, 5)
+  assert.equal(progressiveDecision(read(), 'room-1', node(8), 'assistant'), 'skeleton')
+  const order = []
+  while (read().pendingCount > 0) {
+    env.clock.stepBatch()
+    const active = [...read().activeTurns]
+    order.push(active[active.length - 1])
+  }
+  assert.deepEqual(order, [8, 7, 6, 5, 4])
+})
+
+test('hot session switches batch cached targets again instead of reusing active turns', (t) => {
+  const env = setupController(t)
+  const read = () => env.controller.source.getSnapshot()
+  for (let i = 0; i < 5; i += 1) env.clock.stepBatch()
+  assert.deepEqual([...read().activeTurns].sort((a, b) => a - b), [4, 5, 6, 7, 8])
+
+  env.target2.set(snapshotOf([1, 2, 3, 4, 5, 6, 7, 8]))
+  env.controller.begin('room-2', null)
+  env.setMain('room-2')
+  env.sessions.set({})
+  assert.equal(read().sessionId, 'room-2')
+  assert.equal(read().ready, true)
+  assert.equal(read().activeTurns.size, 0)
+  assert.equal(read().pendingCount, 5)
+  assert.equal(progressiveDecision(read(), 'room-2', node(8), 'assistant'), 'skeleton')
+  const order2 = []
+  while (read().pendingCount > 0) {
+    env.clock.stepBatch()
+    const active = [...read().activeTurns]
+    order2.push(active[active.length - 1])
+  }
+  assert.deepEqual(order2, [8, 7, 6, 5, 4])
+
+  env.controller.begin('room-1', null)
+  env.setMain('room-1')
+  env.sessions.set({})
+  assert.equal(read().sessionId, 'room-1')
+  assert.equal(read().ready, true)
+  assert.equal(read().activeTurns.size, 0)
+  assert.equal(read().pendingCount, 5)
+  assert.equal(progressiveDecision(read(), 'room-1', node(8), 'assistant'), 'skeleton')
+  const order1 = []
+  while (read().pendingCount > 0) {
+    env.clock.stepBatch()
+    const active = [...read().activeTurns]
+    order1.push(active[active.length - 1])
+  }
+  assert.deepEqual(order1, [8, 7, 6, 5, 4])
+})
+
+test('mount hold survives unrelated syncs and messageId-only jumpPending is bounded', (t) => {
+  const env = setupController(t)
+  const read = () => env.controller.source.getSnapshot()
+  for (let i = 0; i < 5; i += 1) env.clock.stepBatch()
+  assert.equal(read().pendingCount, 0)
+  env.triggerRefresh()
+  assert.equal(env.controller.isPending('room-1'), true, 'sync must not clear the mount hold')
+  env.clock.advance(121)
+  assert.equal(env.controller.isPending('room-1'), false)
+
+  env.controller.begin('room-1', { sessionId: 'room-1', messageId: 'line:7' })
+  assert.equal(env.controller.isPending('room-1'), true)
+  env.clock.advance(121)
+  assert.equal(env.controller.isPending('room-1'), false, 'jumpPending must not keep mountPending true forever')
+  env.controller.finishJump()
+})
+
+test('expanded old history ignores off-layout zero-box rows instead of activating them', (t) => {
+  const env = setupController(t, { turns: [1, 2, 3, 4, 5, 6, 7, 8], expanded: true })
+  const zero = { top: 0, bottom: 0, left: 0, right: 0, width: 0, height: 0, x: 0, y: 0, toJSON() {} }
+  for (const turn of [1, 2, 3]) {
+    env.flow.querySelector(`[data-bt-flow-key="n:${turn}"]`).getBoundingClientRect = () => zero
+  }
+  const read = () => env.controller.source.getSnapshot()
+  const order = []
+  for (let i = 0; i < 8; i += 1) {
+    const before = read().activeTurns.size
+    env.clock.stepBatch()
+    const active = [...read().activeTurns]
+    if (active.length > before) order.push(active[active.length - 1])
+  }
+  assert.deepEqual(order, [8, 7, 6, 5, 4])
+  assert.deepEqual([...read().activeTurns].sort((a, b) => a - b), [4, 5, 6, 7, 8])
+  assert.equal(read().pendingCount, 3)
+  assert.equal(env.clock.frames.size, 0)
+  assert.equal(env.clock.timers.size, 0)
+  assert.equal(env.scrollListeners(), 1)
+})
+
+const delay = ms => new Promise(resolve => setTimeout(resolve, ms))
+
+const setupIntegrated = (t, { main = 'room-1', turns = [1, 2, 3, 4, 5, 6, 7, 8], otherTurns = [1, 2] } = {}) => {
+  const dom = new JSDOM('<!doctype html><html><body><div id="scroll" data-bt-scroll><div id="flow" data-bt-flow></div></div></body></html>', { url: 'http://localhost/' })
+  const document = dom.window.document
+  const flow = document.querySelector('#flow')
+  flow.innerHTML = turns.map(turn => `<div class="flowItem" data-bt-flow-key="n:${turn}" data-chat-turn="${turn}"></div>`).join('')
+  dom.window.HTMLElement.prototype.scrollIntoView = () => {}
+  const clock = clockOf()
+  const roster = createSource(rooms)
+  const sessions = createSource({ main })
+  const surface = createSource({ mode: 'bot' })
+  const targets = {
+    'room-1': createSource(snapshotOf(turns)),
+    'room-2': createSource(snapshotOf(otherTurns)),
+  }
+  let mainId = main
+  let progressive
+  const roomHistory = createRoomHistoryController({
+    mainView: () => mainId,
+    sessions,
+    roster,
+    surface,
+    targetFor: id => targets[id],
+    document,
+    MutationObserver: dom.window.MutationObserver,
+    now: clock.nowFn,
+    setTimeout: clock.setTimeout,
+    clearTimeout: clock.clearTimeout,
+    pendingProbeMs: 150,
+    mountPending: info => progressive?.isPending(info?.sessionId) === true,
+  })
+  const progressiveController = createProgressiveController({
+    mainView: () => mainId,
+    sessions,
+    roster,
+    surface,
+    roomHistory: roomHistory.source,
+    targetFor: id => targets[id],
+    document,
+    now: clock.nowFn,
+    setTimeout: clock.setTimeout,
+    clearTimeout: clock.clearTimeout,
+    requestAnimationFrame: clock.requestAnimationFrame,
+    cancelAnimationFrame: clock.cancelAnimationFrame,
+    viewportMargin: 40,
+    mountHoldMs: 120,
+    targetTimeoutMs: 500,
+  })
+  progressive = progressiveController
+  const anchors = new Map()
+  const syncAnchors = () => {
+    const snap = progressiveController.source.getSnapshot()
+    const active = snap.active && snap.ready && !snap.fallback && snap.sessionId === mainId ? snap.activeTurns : new Set()
+    for (const row of flow.querySelectorAll('[data-chat-turn]')) {
+      const turn = Number(row.getAttribute('data-chat-turn'))
+      const shown = mainId === 'room-1' && active.has(turn) && (snap.expanded || !snap.hiddenTurns.has(turn))
+      const anchor = anchors.get(turn)
+      if (shown && !anchor) {
+        const bubble = document.createElement('div')
+        bubble.setAttribute('data-bt-message-session', 'room-1')
+        bubble.setAttribute('data-bt-message-turn', String(turn))
+        bubble.setAttribute('data-bt-message-role', 'response')
+        bubble.setAttribute('data-bt-message-id', `line:${turn}`)
+        row.appendChild(bubble)
+        anchors.set(turn, bubble)
+      } else if (!shown && anchor) {
+        anchor.remove()
+        anchors.delete(turn)
+      }
+    }
+  }
+  progressiveController.source.subscribe(syncAnchors)
+  const stopProgressive = progressiveController.start()
+  const stopRoom = roomHistory.start()
+  syncAnchors()
+  const cleanup = () => {
+    stopProgressive()
+    stopRoom()
+    dom.window.close()
+  }
+  t.after(cleanup)
+  return {
+    dom,
+    document,
+    flow,
+    clock,
+    targets,
+    progressive: progressiveController,
+    roomHistory,
+    show: (sessionId) => {
+      mainId = sessionId
+      sessions.set({ main: sessionId, tick: clock.now })
+    },
+  }
+}
+
+test('real controllers auto-expand old messageId-only jumps in the same session and across sessions', async (t) => {
+  for (const scenario of ['same', 'cross']) {
+    const env = setupIntegrated(t, { main: scenario === 'same' ? 'room-1' : 'room-2' })
+    const jump = messageJumpTarget('room-1', {
+      group: true,
+      role: 'response',
+      messageId: 'line:1',
+      sessionIds: ['room-1', 'room-2'],
+    })
+    assert.equal(jump.turn, undefined)
+    env.progressive.begin('room-1', jump)
+    assert.equal(env.roomHistory.expandFor('room-1', jump), false)
+    if (scenario === 'cross') {
+      env.show('room-1')
+      assert.equal(env.progressive.source.getSnapshot().ready, true)
+      assert.equal(env.progressive.source.getSnapshot().activeTurns.size, 0)
+      assert.equal(env.progressive.source.getSnapshot().pendingCount, 5)
+    }
+    for (let i = 0; i < 5; i += 1) env.clock.stepBatch()
+    assert.equal(env.progressive.source.getSnapshot().pendingCount, 0)
+    assert.equal(env.roomHistory.source.getSnapshot().expanded, false)
+    env.clock.advance(150)
+    assert.equal(env.roomHistory.source.getSnapshot().expanded, true, `${scenario} old target expands after bounded probe`)
+    for (let i = 0; i < 3; i += 1) env.clock.stepBatch()
+    assert.equal(env.progressive.source.getSnapshot().activeTurns.has(1), true)
+    assert.ok(findMessageRow(env.document, { sessionId: 'room-1', messageId: 'line:1' }))
+
+    let pages = 0
+    const paging = {
+      ready: () => true,
+      loading: () => false,
+      failed: () => false,
+      hasMore: () => true,
+      loadOlder: () => { pages += 1 },
+    }
+    const outcomes = []
+    const cancel = jumpToMessageThroughHistory(env.document, jump, () => 'room-1', () => true, paging, {
+      settleMs: 1000,
+      onFinished: (outcome) => {
+        outcomes.push(outcome)
+        env.progressive.finishJump()
+      },
+    })
+    t.after(cancel)
+    await delay(40)
+    assert.deepEqual(outcomes, ['found'], scenario)
+    assert.equal(pages, 0, `${scenario} found target needs no history paging`)
+    assert.equal(env.roomHistory.source.getSnapshot().expanded, true)
+    const row = env.document.querySelector('[data-bt-message-id="line:1"]')
+    assert.ok(row)
+    assert.ok(row.classList.contains('bt-message-jump'))
+  }
+})
+
+test('real controllers keep recent messageId-only jumps folded in the same session and across sessions', async (t) => {
+  for (const scenario of ['same', 'cross']) {
+    const env = setupIntegrated(t, { main: scenario === 'same' ? 'room-1' : 'room-2' })
+    const jump = messageJumpTarget('room-1', {
+      group: true,
+      role: 'response',
+      messageId: 'line:7',
+      sessionIds: ['room-1', 'room-2'],
+    })
+    env.progressive.begin('room-1', jump)
+    assert.equal(env.roomHistory.expandFor('room-1', jump), false)
+    if (scenario === 'cross') {
+      env.show('room-1')
+      assert.equal(env.progressive.source.getSnapshot().ready, true)
+      assert.equal(env.progressive.source.getSnapshot().pendingCount, 5)
+    }
+    for (let i = 0; i < 5; i += 1) env.clock.stepBatch()
+    assert.equal(env.progressive.source.getSnapshot().pendingCount, 0)
+    assert.ok(findMessageRow(env.document, { sessionId: 'room-1', messageId: 'line:7' }))
+    env.clock.advance(150)
+    assert.equal(env.roomHistory.source.getSnapshot().expanded, false, `${scenario} recent target stays folded`)
+    assert.equal(env.document.querySelectorAll('[data-bt-room-collapsed]').length, 3)
+
+    const outcomes = []
+    const cancel = jumpToMessageThroughHistory(env.document, jump, () => 'room-1', () => true, null, {
+      settleMs: 1000,
+      onFinished: (outcome) => {
+        outcomes.push(outcome)
+        env.progressive.finishJump()
+      },
+    })
+    t.after(cancel)
+    await delay(40)
+    assert.deepEqual(outcomes, ['found'], scenario)
+    assert.equal(env.roomHistory.source.getSnapshot().expanded, false)
+    const row = env.document.querySelector('[data-bt-message-id="line:7"]')
+    assert.ok(row)
+    assert.ok(row.classList.contains('bt-message-jump'))
+  }
 })

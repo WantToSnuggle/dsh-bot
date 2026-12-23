@@ -312,32 +312,42 @@ export function createRoomHistoryController({
       publish({ ...state, expanded: true })
     }
   }
+  const ensurePendingDeadlines = (info) => {
+    const at = now()
+    if (!Number.isFinite(info.probeDeadline)) info.probeDeadline = at + pendingProbeMs
+    if (!Number.isFinite(info.mountDeadline)) info.mountDeadline = at + pendingProbeMs * 4
+    return at
+  }
   const probePending = (info) => {
     pendingProbeTimer = null
     if (pending !== info) return
     if (!state.active || !state.ready || state.roomId !== info.roomId) return
     if (targetMountedInRecent(info)) { clearPending(); return }
+    const at = ensurePendingDeadlines(info)
     if (isMountPending(info)) {
-      info.probeDeadline = now() + pendingProbeMs
+      if (at >= info.mountDeadline) { expandPending(); return }
+      info.probeDeadline = Math.min(at + pendingProbeMs, info.mountDeadline)
       pendingProbeTimer = setTimer(() => probePending(info), 30)
       return
     }
     if (hasTargetSessionDom(info)) { expandPending(); return }
-    const remaining = info.probeDeadline - now()
+    const remaining = info.probeDeadline - at
     if (remaining <= 0) { expandPending(); return }
     pendingProbeTimer = setTimer(() => probePending(info), Math.min(30, remaining))
   }
   const evaluatePendingTarget = (info) => {
     if (targetMountedInRecent(info)) { clearPending(); return }
+    const at = ensurePendingDeadlines(info)
     if (isMountPending(info)) {
-      info.probeDeadline = now() + pendingProbeMs
+      if (at >= info.mountDeadline) { expandPending(); return }
+      info.probeDeadline = Math.min(at + pendingProbeMs, info.mountDeadline)
       if (pendingProbeTimer === null || pendingProbeTimer === undefined) {
         pendingProbeTimer = setTimer(() => probePending(info), 30)
       }
       return
     }
     if (hasTargetSessionDom(info)) { expandPending(); return }
-    if (!Number.isFinite(info.probeDeadline)) info.probeDeadline = now() + pendingProbeMs
+    if (at >= info.probeDeadline) { expandPending(); return }
     if (pendingProbeTimer === null || pendingProbeTimer === undefined) {
       pendingProbeTimer = setTimer(() => probePending(info), 0)
     }
