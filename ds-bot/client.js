@@ -45455,8 +45455,15 @@ function createProgressiveController({
   const rememberScroll = (scroller) => {
     lastScrollTop = scrollMetrics(scroller).top;
   };
-  const pinBottom = (scroller, metrics) => {
+  const pinBottom = (scroller, metrics, force = false) => {
     if (!scroller) return;
+    if (force) {
+      const height = Number(scroller.scrollHeight) || 0;
+      const client = Number(scroller.clientHeight) || 0;
+      scroller.scrollTop = height;
+      lastScrollTop = Math.max(0, height - client);
+      return;
+    }
     const current2 = metrics ?? scrollMetrics(scroller);
     if (current2.gap > 2) {
       scroller.scrollTop = current2.height;
@@ -45515,7 +45522,7 @@ function createProgressiveController({
     const scroller = snap.scroller;
     if (!scroller) return;
     if (snap.atBottom || stickyBottom && !jumpActive()) {
-      pinBottom(scroller);
+      pinBottom(scroller, void 0, true);
       return;
     }
     if (snap.anchor?.element && snap.anchor.element.isConnected !== false && typeof snap.anchor.element.getBoundingClientRect === "function") {
@@ -45686,7 +45693,7 @@ function createProgressiveController({
   const onResize2 = () => {
     if (!stickyBottom || jumpActive()) return;
     const scroller = scrollerElement();
-    if (scroller) pinBottom(scroller);
+    if (scroller) pinBottom(scroller, void 0, true);
   };
   const attachResizeObserver = () => {
     if (resizeObserver || typeof ResizeObserverCtor !== "function") return;
@@ -45721,11 +45728,11 @@ function createProgressiveController({
     } catch {
     }
   };
-  const syncScrollListener = (needed) => {
+  const syncScrollListener = (needed, skipInitialSample = false) => {
     if (needed) {
       if (!scrollAttached && doc && typeof doc.addEventListener === "function") {
         try {
-          doc.addEventListener("scroll", onScroll, true);
+          doc.addEventListener("scroll", onScroll, { capture: true, passive: true });
           scrollAttached = true;
         } catch {
           scrollAttached = false;
@@ -45754,7 +45761,7 @@ function createProgressiveController({
           attachResizeObserver();
           refreshObservedContent();
         }
-        if (!scrollSampled && !jumpActive()) {
+        if (!skipInitialSample && !scrollSampled && !jumpActive()) {
           const scroller = scrollerElement();
           if (scroller) {
             const metrics = scrollMetrics(scroller);
@@ -45847,7 +45854,7 @@ function createProgressiveController({
       queueTimer();
     }
   };
-  const syncScheduler = () => {
+  const syncScheduler = (skipInitialSample = false) => {
     if (!state.active || !state.ready || fallback) {
       cancelBatch();
       syncScrollListener(false);
@@ -45860,10 +45867,10 @@ function createProgressiveController({
       cancelBatch();
       slowFrame = false;
       const keepSticky = scrollAttached && stickyBottom && !jumpActive();
-      syncScrollListener(hasRestore || keepSticky);
+      syncScrollListener(hasRestore || keepSticky, skipInitialSample);
       return;
     }
-    syncScrollListener(true);
+    syncScrollListener(true, skipInitialSample);
     if (batchCancel) return;
     const next = selectNextTurn();
     if (next !== null) scheduleBatch(next);
@@ -46008,6 +46015,20 @@ function createProgressiveController({
     for (const turn of pendingTurns) {
       if (activeTurns.has(turn)) pendingTurns.delete(turn);
     }
+    let immediateRecent = null;
+    let capturedInitialSample = false;
+    if (!expanded) {
+      const recent = pendingRecentBatch();
+      if (recent.length > 0) {
+        immediateRecent = captureScroll();
+        capturedInitialSample = immediateRecent !== null;
+        for (const turn of recent) {
+          activeTurns.add(turn);
+          pendingTurns.delete(turn);
+        }
+        if (pendingTurns.size === 0) markMountHold();
+      }
+    }
     knownTurns = planTurns;
     fallback = false;
     state = {
@@ -46022,7 +46043,8 @@ function createProgressiveController({
       pendingCount: pendingTurns.size
     };
     source.set(state);
-    syncScheduler();
+    if (immediateRecent) queueRestore(immediateRecent);
+    syncScheduler(capturedInitialSample);
   };
   function sync2() {
     if (!started) return;

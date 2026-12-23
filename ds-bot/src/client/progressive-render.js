@@ -514,8 +514,15 @@ export function createProgressiveController({
   const rememberScroll = (scroller) => {
     lastScrollTop = scrollMetrics(scroller).top
   }
-  const pinBottom = (scroller, metrics) => {
+  const pinBottom = (scroller, metrics, force = false) => {
     if (!scroller) return
+    if (force) {
+      const height = Number(scroller.scrollHeight) || 0
+      const client = Number(scroller.clientHeight) || 0
+      scroller.scrollTop = height
+      lastScrollTop = Math.max(0, height - client)
+      return
+    }
     const current = metrics ?? scrollMetrics(scroller)
     if (current.gap > 2) {
       scroller.scrollTop = current.height
@@ -574,7 +581,7 @@ export function createProgressiveController({
     const scroller = snap.scroller
     if (!scroller) return
     if (snap.atBottom || (stickyBottom && !jumpActive())) {
-      pinBottom(scroller)
+      pinBottom(scroller, undefined, true)
       return
     }
     if (snap.anchor?.element && snap.anchor.element.isConnected !== false && typeof snap.anchor.element.getBoundingClientRect === 'function') {
@@ -735,7 +742,7 @@ export function createProgressiveController({
   const onResize = () => {
     if (!stickyBottom || jumpActive()) return
     const scroller = scrollerElement()
-    if (scroller) pinBottom(scroller)
+    if (scroller) pinBottom(scroller, undefined, true)
   }
   const attachResizeObserver = () => {
     if (resizeObserver || typeof ResizeObserverCtor !== 'function') return
@@ -766,11 +773,11 @@ export function createProgressiveController({
       observedContent = flow
     } catch { /* observer unavailable */ }
   }
-  const syncScrollListener = (needed) => {
+  const syncScrollListener = (needed, skipInitialSample = false) => {
     if (needed) {
       if (!scrollAttached && doc && typeof doc.addEventListener === 'function') {
         try {
-          doc.addEventListener('scroll', onScroll, true)
+          doc.addEventListener('scroll', onScroll, { capture: true, passive: true })
           scrollAttached = true
         } catch { scrollAttached = false }
       }
@@ -795,7 +802,7 @@ export function createProgressiveController({
           attachResizeObserver()
           refreshObservedContent()
         }
-        if (!scrollSampled && !jumpActive()) {
+        if (!skipInitialSample && !scrollSampled && !jumpActive()) {
           // Pin the first near-bottom frame before the shell's own tail-follow sample sees a transient gap.
           // A pre-restore scroller still at the top must not lock sticky bottom off.
           const scroller = scrollerElement()
@@ -890,7 +897,7 @@ export function createProgressiveController({
       queueTimer()
     }
   }
-  const syncScheduler = () => {
+  const syncScheduler = (skipInitialSample = false) => {
     if (!state.active || !state.ready || fallback) {
       cancelBatch()
       syncScrollListener(false)
@@ -905,10 +912,10 @@ export function createProgressiveController({
       // Late lazy bubbles/attachments can still grow after the last batch; keep pinning
       // while the reader stays at bottom, and release as soon as they scroll up or leave.
       const keepSticky = scrollAttached && stickyBottom && !jumpActive()
-      syncScrollListener(hasRestore || keepSticky)
+      syncScrollListener(hasRestore || keepSticky, skipInitialSample)
       return
     }
-    syncScrollListener(true)
+    syncScrollListener(true, skipInitialSample)
     if (batchCancel) return
     const next = selectNextTurn()
     if (next !== null) scheduleBatch(next)
@@ -1050,6 +1057,22 @@ export function createProgressiveController({
     for (const turn of pendingTurns) {
       if (activeTurns.has(turn)) pendingTurns.delete(turn)
     }
+    // The default recent window ships with the first ready publication so the
+    // framework and its five turns land in one React commit (no skeleton frame).
+    let immediateRecent = null
+    let capturedInitialSample = false
+    if (!expanded) {
+      const recent = pendingRecentBatch()
+      if (recent.length > 0) {
+        immediateRecent = captureScroll()
+        capturedInitialSample = immediateRecent !== null
+        for (const turn of recent) {
+          activeTurns.add(turn)
+          pendingTurns.delete(turn)
+        }
+        if (pendingTurns.size === 0) markMountHold()
+      }
+    }
     knownTurns = planTurns
     fallback = false
     state = {
@@ -1064,7 +1087,8 @@ export function createProgressiveController({
       pendingCount: pendingTurns.size,
     }
     source.set(state)
-    syncScheduler()
+    if (immediateRecent) queueRestore(immediateRecent)
+    syncScheduler(capturedInitialSample)
   }
 
   function sync() {

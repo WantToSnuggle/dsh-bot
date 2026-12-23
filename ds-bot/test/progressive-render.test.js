@@ -377,81 +377,54 @@ test('progressive plan and decision render skeleton first, hidden turns stay hid
   assert.equal(otherChat.type, Inner)
 })
 
-test('framework becomes ready before content; default recent window activates all visible turns in one batch', (t) => {
+test('ready state publishes the framework and default recent window together without a skeleton commit', (t) => {
   const env = setupController(t)
   const read = () => env.controller.source.getSnapshot()
-  const activePublications = []
-  env.controller.source.subscribe(() => {
-    const state = read()
-    if (state.activeTurns.size > 0) {
-      activePublications.push({
-        size: state.activeTurns.size,
-        pending: state.pendingCount,
-        turns: [...state.activeTurns].sort((a, b) => a - b),
-      })
-    }
-  })
   assert.equal(read().active, true)
   assert.equal(read().ready, true)
-  assert.equal(read().activeTurns.size, 0)
-  assert.equal(read().pendingCount, 5)
-  assert.equal(progressiveDecision(read(), 'room-1', node(8), 'assistant'), 'skeleton')
-  assert.equal(env.clock.frames.size, 1)
-  assert.equal(env.clock.timers.size, 0)
-  assert.equal(env.clock.flushFrame(), true)
-  assert.equal(env.clock.timers.size, 1)
-  assert.equal(read().activeTurns.size, 0)
-  assert.equal(env.clock.flushTimers() >= 1, true)
-  assert.deepEqual(activePublications, [{ size: 5, pending: 0, turns: [4, 5, 6, 7, 8] }], 'one publication / commit reveals the whole recent window')
+  assert.equal(read().activeTurns.size, 5)
   assert.deepEqual([...read().activeTurns].sort((a, b) => a - b), [4, 5, 6, 7, 8])
   assert.equal(read().pendingCount, 0)
   assert.equal(read().expanded, false)
-  for (const turn of [4, 5, 6, 7, 8]) {
-    assert.equal(progressiveDecision(read(), 'room-1', node(turn), 'assistant'), 'show')
-  }
+  assert.equal(progressiveDecision(read(), 'room-1', node(8), 'assistant'), 'show')
   assert.equal(progressiveDecision(read(), 'room-1', node(1), 'assistant'), 'hide')
+  assert.equal(env.clock.frames.size, 0, 'no reveal frame is queued after the synchronized publication')
+  assert.equal(env.clock.timers.size, 1, 'only the post-commit scroll restore is queued')
+  const activePublications = []
+  env.controller.source.subscribe(() => {
+    const state = read()
+    if (state.activeTurns.size > 0) activePublications.push(state.activeTurns.size)
+  })
+  env.clock.stepBatch()
+  assert.deepEqual(activePublications, [], 'no second reveal publication follows the ready commit')
+  assert.equal(env.scrollListeners(), 1, 'sticky bottom monitor stays attached until the reader leaves the bottom')
   assert.equal(env.clock.frames.size, 0)
   assert.equal(env.clock.timers.size, 0)
-  assert.equal(env.scrollListeners(), 1, 'sticky bottom monitor stays attached until the reader leaves the bottom')
-  env.clock.stepBatch()
-  assert.equal(activePublications.length, 1, 'no extra reveal frame or timer follows the single batch')
 })
 
-test('fewer than five recent turns all activate in the same single batch', (t) => {
+test('fewer than five recent turns all publish with the ready framework', (t) => {
   const env = setupController(t, { turns: [1, 2, 3] })
   const read = () => env.controller.source.getSnapshot()
-  let activePublications = 0
-  env.controller.source.subscribe(() => {
-    if (read().activeTurns.size > 0) activePublications += 1
-  })
-  assert.equal(read().pendingCount, 3)
-  assert.equal(read().activeTurns.size, 0)
-  env.clock.flushFrame()
-  assert.equal(read().activeTurns.size, 0)
-  env.clock.flushTimers()
+  assert.equal(read().ready, true)
   assert.deepEqual([...read().activeTurns].sort((a, b) => a - b), [1, 2, 3])
   assert.equal(read().pendingCount, 0)
-  assert.equal(activePublications, 1)
+  assert.equal(env.clock.frames.size, 0)
+  assert.equal(env.clock.timers.size, 1)
+  env.clock.stepBatch()
   assert.equal(env.clock.frames.size, 0)
   assert.equal(env.clock.timers.size, 0)
 })
 
-test('slow rAF still activates the default recent window in one batch', (t) => {
+test('slow rAF does not delay the default recent window publication', (t) => {
   const env = setupController(t)
   const read = () => env.controller.source.getSnapshot()
-  let activePublications = 0
-  env.controller.source.subscribe(() => {
-    if (read().activeTurns.size > 0) activePublications += 1
-  })
-  env.clock.advance(200)
-  assert.equal(env.clock.flushFrame(), true)
-  assert.equal(env.clock.timers.size, 1)
-  assert.equal(env.clock.flushTimers() >= 1, true)
-  assert.deepEqual([...read().activeTurns].sort((a, b) => a - b), [4, 5, 6, 7, 8])
+  assert.equal(read().ready, true)
+  assert.equal(read().activeTurns.size, 5)
   assert.equal(read().pendingCount, 0)
-  assert.equal(activePublications, 1)
+  env.clock.advance(200)
   assert.equal(env.clock.frames.size, 0)
-  assert.equal(env.clock.timers.size, 0)
+  env.clock.flushTimers()
+  assert.deepEqual([...read().activeTurns].sort((a, b) => a - b), [4, 5, 6, 7, 8])
   assert.equal(env.scrollListeners(), 1)
 })
 
@@ -526,12 +499,9 @@ test('all five recent gates reveal with bt-prog-in while hooks stay unconditiona
 test('bottom anchoring keeps the scroller pinned after a batch grows content', (t) => {
   const env = setupController(t, { turns: [1, 2, 3] })
   const read = () => env.controller.source.getSnapshot()
-  env.controller.source.subscribe(() => {
-    env.setScrollHeightExtra(env.controller.source.getSnapshot().activeTurns.size * 100)
-  })
-  assert.equal(read().pendingCount, 3)
-  env.clock.stepBatch()
   assert.equal(read().pendingCount, 0)
+  env.setScrollHeightExtra(read().activeTurns.size * 100)
+  env.clock.stepBatch()
   assert.equal(env.getScrollTop(), 1300)
 })
 
@@ -655,23 +625,25 @@ test('near-bottom attach reads scroll metrics once', (t) => {
   assert.equal(env.metricsReads.client, 1)
 })
 
-test('a batch reads scroll metrics once for capture and once for restore', (t) => {
+test('a default window reads scroll metrics once for initial capture and only height/client for restore', (t) => {
   const env = setupController(t, { turns: [1, 2, 3] })
   const read = () => env.controller.source.getSnapshot()
-  env.controller.source.subscribe(() => {
-    env.setScrollHeightExtra(read().activeTurns.size * 100)
-  })
-  env.resetMetricsReads()
+  assert.equal(read().activeTurns.size, 3)
+  assert.equal(env.metricsReads.top, 1)
+  assert.equal(env.metricsReads.height, 1)
+  assert.equal(env.metricsReads.client, 1)
+  env.setScrollHeightExtra(read().activeTurns.size * 100)
   env.clock.stepBatch()
   assert.equal(read().pendingCount, 0)
   assert.equal(env.getScrollTop(), 1300)
-  assert.equal(env.metricsReads.top, 2)
+  assert.equal(env.metricsReads.top, 1, 'restore pins to the bottom without re-reading scrollTop')
   assert.equal(env.metricsReads.height, 2)
   assert.equal(env.metricsReads.client, 2)
 })
 
 test('a scroll pin reads scroll metrics once', (t) => {
   const env = setupController(t, { turns: [1, 2, 3] })
+  env.clock.stepBatch()
   const scroll = clampScroller(env, { top: 500, contentHeight: 1000 })
   env.resetMetricsReads()
   scroll.setHeight(1500)
@@ -1108,10 +1080,11 @@ test('background old-history fill cancels immediately on collapse, switch, or st
   assert.equal(envStop.scrollListeners(), 0)
 })
 
-test('switching away, collapsing or stopping cancels pending batches and leaves no timer or listener', (t) => {
+test('switching away, collapsing or stopping cancels pending restore and leaves no timer or listener', (t) => {
   const env = setupController(t)
   const read = () => env.controller.source.getSnapshot()
-  assert.equal(env.clock.frames.size, 1)
+  assert.equal(read().activeTurns.size, 5)
+  assert.equal(env.clock.timers.size, 1)
   env.controller.begin('room-2', null)
   assert.equal(read().sessionId, 'room-2')
   assert.equal(read().ready, false)
@@ -1124,8 +1097,10 @@ test('switching away, collapsing or stopping cancels pending batches and leaves 
   env.sessions.set({ main: 'room-2' })
   assert.equal(read().sessionId, 'room-2')
   assert.equal(read().ready, true)
-  assert.equal(read().pendingCount, 2)
-  assert.equal(env.clock.frames.size, 1)
+  assert.equal(read().pendingCount, 0)
+  assert.equal(read().activeTurns.size, 2)
+  assert.equal(env.clock.frames.size, 0)
+  assert.equal(env.clock.timers.size, 1)
   env.stop()
   assert.equal(read().active, false)
   assert.equal(env.clock.frames.size, 0)
@@ -1240,7 +1215,7 @@ test('mountPending holds messageId-only fold decisions until recent turns mount,
   assert.equal(controller2.source.getSnapshot().expanded, true)
 })
 
-test('empty snapshot waits for data, then shows skeleton and activates the recent window in one batch', (t) => {
+test('empty snapshot waits for data, then publishes framework and recent window together', (t) => {
   const env = setupController(t, { turns: [1, 2, 3, 4, 5, 6, 7, 8], emptyTarget: true, targetTimeoutMs: 500 })
   const read = () => env.controller.source.getSnapshot()
   assert.equal(read().active, true)
@@ -1253,23 +1228,21 @@ test('empty snapshot waits for data, then shows skeleton and activates the recen
   env.target1.set(snapshotOf([1, 2, 3, 4, 5, 6, 7, 8]))
   assert.equal(read().ready, true)
   assert.equal(read().fallback, false)
-  assert.equal(read().activeTurns.size, 0, 'first real snapshot must not activate everything')
-  assert.equal(read().pendingCount, 5)
-  assert.equal(progressiveDecision(read(), 'room-1', node(8), 'assistant'), 'skeleton')
+  assert.deepEqual([...read().activeTurns].sort((a, b) => a - b), [4, 5, 6, 7, 8])
+  assert.equal(read().pendingCount, 0)
+  assert.equal(progressiveDecision(read(), 'room-1', node(8), 'assistant'), 'show')
   assert.equal(progressiveDecision(read(), 'room-1', node(3), 'assistant'), 'hide')
   let activePublications = 0
   env.controller.source.subscribe(() => {
     if (read().activeTurns.size > 0) activePublications += 1
   })
   env.clock.stepBatch()
-  assert.deepEqual([...read().activeTurns].sort((a, b) => a - b), [4, 5, 6, 7, 8])
-  assert.equal(read().pendingCount, 0)
-  assert.equal(activePublications, 1)
+  assert.equal(activePublications, 0)
   assert.equal(env.clock.frames.size, 0)
   assert.equal(env.clock.timers.size, 0)
 })
 
-test('empty snapshot falls back after the target timeout and still activates recent turns in one batch once data arrives', (t) => {
+test('empty snapshot falls back after the target timeout and still publishes recent turns once data arrives', (t) => {
   const env = setupController(t, { turns: [1, 2, 3, 4, 5, 6, 7, 8], emptyTarget: true, targetTimeoutMs: 500 })
   const read = () => env.controller.source.getSnapshot()
   env.clock.advance(500)
@@ -1281,17 +1254,15 @@ test('empty snapshot falls back after the target timeout and still activates rec
   env.target1.set(snapshotOf([1, 2, 3, 4, 5, 6, 7, 8]))
   assert.equal(read().ready, true)
   assert.equal(read().fallback, false)
-  assert.equal(read().activeTurns.size, 0)
-  assert.equal(read().pendingCount, 5)
-  assert.equal(progressiveDecision(read(), 'room-1', node(8), 'assistant'), 'skeleton')
-  env.clock.stepBatch()
   assert.deepEqual([...read().activeTurns].sort((a, b) => a - b), [4, 5, 6, 7, 8])
   assert.equal(read().pendingCount, 0)
+  assert.equal(progressiveDecision(read(), 'room-1', node(8), 'assistant'), 'show')
+  env.clock.stepBatch()
   assert.equal(env.clock.frames.size, 0)
   assert.equal(env.clock.timers.size, 0)
 })
 
-test('hot session switches activate cached recent windows in one batch instead of reusing active turns', (t) => {
+test('hot session switches publish cached recent windows together instead of reusing active turns', (t) => {
   const env = setupController(t)
   const read = () => env.controller.source.getSnapshot()
   env.clock.stepBatch()
@@ -1303,11 +1274,10 @@ test('hot session switches activate cached recent windows in one batch instead o
   env.sessions.set({})
   assert.equal(read().sessionId, 'room-2')
   assert.equal(read().ready, true)
-  assert.equal(read().activeTurns.size, 0)
-  assert.equal(read().pendingCount, 5)
-  assert.equal(progressiveDecision(read(), 'room-2', node(8), 'assistant'), 'skeleton')
-  env.clock.stepBatch()
   assert.deepEqual([...read().activeTurns].sort((a, b) => a - b), [4, 5, 6, 7, 8])
+  assert.equal(read().pendingCount, 0)
+  assert.equal(progressiveDecision(read(), 'room-2', node(8), 'assistant'), 'show')
+  env.clock.stepBatch()
   assert.equal(read().pendingCount, 0)
 
   env.controller.begin('room-1', null)
@@ -1315,11 +1285,10 @@ test('hot session switches activate cached recent windows in one batch instead o
   env.sessions.set({})
   assert.equal(read().sessionId, 'room-1')
   assert.equal(read().ready, true)
-  assert.equal(read().activeTurns.size, 0)
-  assert.equal(read().pendingCount, 5)
-  assert.equal(progressiveDecision(read(), 'room-1', node(8), 'assistant'), 'skeleton')
-  env.clock.stepBatch()
   assert.deepEqual([...read().activeTurns].sort((a, b) => a - b), [4, 5, 6, 7, 8])
+  assert.equal(read().pendingCount, 0)
+  assert.equal(progressiveDecision(read(), 'room-1', node(8), 'assistant'), 'show')
+  env.clock.stepBatch()
   assert.equal(read().pendingCount, 0)
 })
 
@@ -1484,8 +1453,8 @@ test('real controllers auto-expand old messageId-only jumps in the same session 
     if (scenario === 'cross') {
       env.show('room-1')
       assert.equal(env.progressive.source.getSnapshot().ready, true)
-      assert.equal(env.progressive.source.getSnapshot().activeTurns.size, 0)
-      assert.equal(env.progressive.source.getSnapshot().pendingCount, 5)
+      assert.deepEqual([...env.progressive.source.getSnapshot().activeTurns].sort((a, b) => a - b), [4, 5, 6, 7, 8])
+      assert.equal(env.progressive.source.getSnapshot().pendingCount, 0)
     }
     env.clock.stepBatch()
     assert.equal(env.progressive.source.getSnapshot().pendingCount, 0)
@@ -1538,7 +1507,8 @@ test('real controllers keep recent messageId-only jumps folded in the same sessi
     if (scenario === 'cross') {
       env.show('room-1')
       assert.equal(env.progressive.source.getSnapshot().ready, true)
-      assert.equal(env.progressive.source.getSnapshot().pendingCount, 5)
+      assert.deepEqual([...env.progressive.source.getSnapshot().activeTurns].sort((a, b) => a - b), [4, 5, 6, 7, 8])
+      assert.equal(env.progressive.source.getSnapshot().pendingCount, 0)
     }
     env.clock.stepBatch()
     assert.equal(env.progressive.source.getSnapshot().pendingCount, 0)
@@ -1599,8 +1569,8 @@ test('real controllers keep cold empty snapshots loading until real history reso
     assert.equal(env.roomHistory.source.getSnapshot().ready, true)
     assert.equal(env.roomHistory.source.getSnapshot().expanded, false, `${scenario.messageId}: real history starts folded`)
     assert.equal(env.progressive.source.getSnapshot().ready, true)
-    assert.equal(env.progressive.source.getSnapshot().activeTurns.size, 0)
-    assert.equal(env.progressive.source.getSnapshot().pendingCount, 5)
+    assert.deepEqual([...env.progressive.source.getSnapshot().activeTurns].sort((a, b) => a - b), [4, 5, 6, 7, 8])
+    assert.equal(env.progressive.source.getSnapshot().pendingCount, 0)
 
     env.clock.stepBatch()
     assert.equal(env.progressive.source.getSnapshot().pendingCount, 0)
