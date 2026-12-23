@@ -65,6 +65,45 @@ export function teamActions({ call, after, partFor, roster, ui, live, cards, hel
     }
     return next
   }
+  // Group switches mount several settled windows at once; one microtask batch keeps them
+  // to one `group-rows-batch` call per render wave instead of N concurrent reads.
+  const groupRowsQueue = []
+  let groupRowsFlushScheduled = false
+  const groupRowsPayload = (roomId, from, to, anchor) => ({ roomId, from, ...(to === undefined ? {} : { to }), ...(anchor === undefined ? {} : { anchor }) })
+  const groupRowsSingle = (item) => {
+    try {
+      return Promise.resolve(call('group-rows', groupRowsPayload(item.roomId, item.from, item.to, item.anchor))).catch(() => null)
+    } catch { return Promise.resolve(null) }
+  }
+  const flushGroupRows = () => {
+    groupRowsFlushScheduled = false
+    const pending = groupRowsQueue.splice(0)
+    if (pending.length === 0) return
+    if (pending.length === 1) {
+      const [item] = pending
+      void groupRowsSingle(item).then(item.resolve)
+      return
+    }
+    let response
+    try {
+      response = call('group-rows-batch', { requests: pending.map(item => groupRowsPayload(item.roomId, item.from, item.to, item.anchor)) })
+    } catch (error) {
+      response = Promise.reject(error)
+    }
+    void Promise.resolve(response).then(
+      (answer) => {
+        const results = Array.isArray(answer?.results) ? answer.results : []
+        pending.forEach((item, index) => item.resolve(results[index] ?? null))
+      },
+      (error) => {
+        if (error?.code === 'bot/not-found' && /Unknown endpoint/i.test(String(error?.message ?? ''))) {
+          for (const item of pending) void groupRowsSingle(item).then(item.resolve)
+          return
+        }
+        for (const item of pending) item.resolve(null)
+      },
+    )
+  }
   const sectionSaves = new Map()
   const saveSection = async (payload) => {
     const { id, collapsed } = payload
@@ -654,7 +693,12 @@ export function teamActions({ call, after, partFor, roster, ui, live, cards, hel
     exchangeText: (id, a, b) => call('exchange-text', { id, ...(a !== undefined && b !== undefined ? { a, b } : {}) }).catch(() => undefined),
     fileText: file => call('file-text', { file }).catch(() => undefined),
     roomProgress: roomId => call('room-progress', { roomId }).catch(() => []),
-    groupRows: (roomId, from, to, anchor) => call('group-rows', { roomId, from, ...(to === undefined ? {} : { to }), ...(anchor === undefined ? {} : { anchor }) }).catch(() => null),
+    groupRows: (roomId, from, to, anchor) => new Promise((resolve) => {
+      groupRowsQueue.push({ roomId, from, to, anchor, resolve })
+      if (groupRowsFlushScheduled) return
+      groupRowsFlushScheduled = true
+      Promise.resolve().then(flushGroupRows)
+    }),
     groupRelayReplies: (sessionId, preview) => call('group-relay-replies', { sessionId, preview }).catch(() => null),
     earlier: (sessionId, cursor, deliverables = false, signal) => call('earlier', { sessionId, cursor: cursor ?? null, ...(deliverables ? { deliverables: true } : {}) }, signal),
     // Hours come back in this browser's time zone, so days start at local midnight.

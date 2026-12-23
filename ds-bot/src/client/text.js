@@ -579,13 +579,19 @@ export function runStatsOf(values) {
 
 // Find the session currently retained by the main view without allocating an
 // `Object.values(list.byId)` array on every session-list subscriber tick.
+const mainViewCache = new WeakMap()
 export function mainViewSessionOf(list) {
   const byId = list?.byId
   if (!byId || typeof byId !== 'object') return undefined
+  const cached = mainViewCache.get(byId)
+  if (cached !== undefined && byId[cached.id] === cached && (cached.retainedBy?.mainView ?? 0) > 0) return cached
   for (const key in byId) {
     if (!Object.hasOwn(byId, key)) continue
     const session = byId[key]
-    if ((session?.retainedBy?.mainView ?? 0) > 0) return session
+    if ((session?.retainedBy?.mainView ?? 0) > 0) {
+      mainViewCache.set(byId, session)
+      return session
+    }
   }
   return undefined
 }

@@ -41,7 +41,7 @@ import { botReactionIdentity, firstPendingLegacyKey, postReactionIdentity, readR
 import { layoutOf, thinkingShown } from './themes.js'
 import { ESCAPE_PRIORITY, useEscape } from './overlay-hooks.js'
 import { messagePopupRoot } from './popup-ownership.js'
-import { lruGet, lruSet, memo, useRosterPick } from './memo.js'
+import { hasLayoutDocument, lruGet, lruSet, memo, useRosterPick } from './memo.js'
 import { safeRenderCard, wrapCellBoundary } from './error-boundary.js'
 
 export { clockLabel }
@@ -888,9 +888,7 @@ const scheduleLazyCheck = (task) => {
 function useNearViewport(ref, { eager = false, margin = 800 } = {}) {
   // Without a layout engine (JSDOM, hidden documents) there is no viewport to gate on;
   // DS Bot Desktop keeps its own virtualizer, so it never measures lazy placeholders.
-  const [near, setNear] = useState(() => eager || typeof IntersectionObserver !== 'function'
-    || typeof document === 'undefined' || (document.documentElement?.clientHeight ?? 0) === 0
-    || document.documentElement?.dataset?.dsbDesktop !== undefined)
+  const [near, setNear] = useState(() => eager || !hasLayoutDocument())
   useLayoutEffect(() => {
     if (near) return undefined
     if (eager) { setNear(true); return undefined }

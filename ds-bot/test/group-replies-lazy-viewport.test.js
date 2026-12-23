@@ -408,3 +408,29 @@ test('a row already near the viewport loads immediately without an observer wait
   assert.equal(observers.length, 0, 'a visible row never creates an observer')
   mounted.unmount()
 })
+
+test('a settled open range does not refetch when the quiet scope activates, but a new roster revision does', async () => {
+  const { api, mount, timers } = await loadGroupReplies({ defaultRect: NEAR_RECT })
+  api.settledRows.clear()
+  const parts = makeParts()
+  const calls = []
+  const actions = {
+    roomProgress: async () => [],
+    groupRows: async (...args) => {
+      calls.push(args)
+      return { rows: [{ botId: 'writer', text: 'Settled' }], open: true, active: false, speaking: [] }
+    },
+  }
+  const base = props(parts, { content: [{ type: 'text', text: JSON.stringify({ from: 30, to: 34 }) }], actions })
+  const mounted = mount(api.GroupReplies, base)
+  await flush()
+  assert.equal(calls.length, 1, 'first open settles and flips into the quiet scope')
+  mounted.rerender()
+  await flush()
+  assert.equal(calls.length, 1, 'entering the same quiet revision does not refetch the same range')
+  assert.equal(timers.size, 0, 'a settled quiet row schedules no poll')
+  mounted.rerender({ ...base, roster: { ...roster, revision: 2 } })
+  await flush()
+  assert.equal(calls.length, 2, 'a new roster revision still refreshes the quiet range')
+  mounted.unmount()
+})

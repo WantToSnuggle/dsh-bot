@@ -23,6 +23,7 @@ import { t } from './i18n.js'
 import { createConnectionFeedback } from './connection-feedback.js'
 import { settingsPreferences } from './settings-preferences.js'
 import { callServiceMethod, readServiceMember } from './host-service.js'
+import { mainViewSessionOf } from './text.js'
 
 // The child slots of the seat, as ui-settings declares their types.
 // The row that holds the settings trigger. `bt-host-triggerRow` is an external anchor,
@@ -136,7 +137,7 @@ export function desktopUpdateSource(bridge) {
 
 // Whether the first-run steps run: the main view shows no conversation yet.
 export function onboardingActive(state) {
-  const main = Object.values(state?.byId ?? {}).find(session => (session?.retainedBy?.mainView ?? 0) > 0)
+  const main = mainViewSessionOf(state)
   return state?.phase === 'ready' && (main === undefined || main.blank === true)
 }
 

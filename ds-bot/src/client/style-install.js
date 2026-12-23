@@ -67,6 +67,7 @@ const sheetCache = new WeakMap()
 let headObserver = null
 let headTimer = 0
 let headLoadAttached = false
+let previousSheetNames = null
 
 function collectSheetNames() {
   const names = new Set()
@@ -79,14 +80,32 @@ function collectSheetNames() {
   return names
 }
 
+function sameSheetNames(a, b) {
+  if (a.size !== b.size) return false
+  for (const name of a) if (!b.has(name)) return false
+  return true
+}
+
+function currentSheetNames() {
+  const next = collectSheetNames()
+  if (previousSheetNames !== null && sameSheetNames(previousSheetNames, next)) return previousSheetNames
+  previousSheetNames = next
+  return next
+}
+
 function flushCompiledStyles(onlyMissing = false) {
-  let names = null
+  let entries = 0
   for (const entry of compiledEntries) {
     if (entry.disposed) continue
     if (!entry.style.isConnected) document.head.appendChild(entry.style)
-    if (onlyMissing || !entry.needsCompile) continue
-    if (names === null) names = collectSheetNames()
+    if (!onlyMissing && entry.needsCompile) entries += 1
+  }
+  if (onlyMissing || entries === 0) return
+  const names = currentSheetNames()
+  for (const entry of compiledEntries) {
+    if (entry.disposed || !entry.needsCompile || entry.sheetNames === names) continue
     const next = compileFragmentSelectors(entry.text, names)
+    entry.sheetNames = names
     if (entry.style.textContent !== next) entry.style.textContent = next
   }
 }
@@ -146,10 +165,11 @@ export function installCompiledStyles(source, tag) {
   const text = scaleCss(source)
   const needsCompile = /\[class\*="_[\w-]+"\]/.test(text)
   const style = installStyles(needsCompile ? '' : text, tag)
-  const entry = { style, text, needsCompile, disposed: false }
+  const entry = { style, text, needsCompile, disposed: false, sheetNames: null }
   compiledEntries.add(entry)
   if (needsCompile) {
-    const next = compileFragmentSelectors(text, collectSheetNames())
+    entry.sheetNames = currentSheetNames()
+    const next = compileFragmentSelectors(text, entry.sheetNames)
     if (style.textContent !== next) style.textContent = next
   }
   syncHeadWatchers()

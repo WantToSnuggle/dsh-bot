@@ -139,6 +139,31 @@ async function start(t, room, services, extraRooms, bots, llm, top, files = {}) 
   return { home, ctx, agentOf, emit, emitScoped, tool, call, begin, finish, round, say, takePost, selected }
 }
 
+test('group-rows-batch returns per-request rows in order and validates the batch size', async (t) => {
+  const host = await start(t)
+  const round = host.round('batch-rows', host.say('@Writer 批量查询'))
+  await until(() => host.agentOf('gb').calls.length === 1)
+  host.begin('gb')
+  host.finish('gb', 'Done.')
+  await until(() => round() !== undefined)
+  const done = round()
+  const request = { roomId: 'r1', from: done.from, anchor: done.anchor }
+  const single = await host.call('group-rows', request)
+  const batch = await host.call('group-rows-batch', {
+    requests: [request, { roomId: 'missing', from: 1 }, { roomId: 'r1', from: 'bad' }],
+  })
+  assert.equal(batch.ok, true)
+  assert.equal(batch.value.results.length, 3)
+  assert.deepEqual(batch.value.results[0], single.value)
+  assert.deepEqual(batch.value.results[1], { rows: [], open: false, speaking: [] })
+  assert.deepEqual(batch.value.results[2], { rows: [], open: false, speaking: [] })
+  const oversized = await host.call('group-rows-batch', {
+    requests: Array.from({ length: 257 }, () => ({ roomId: 'missing', from: 1 })),
+  })
+  assert.equal(oversized.ok, false)
+  assert.equal(oversized.error.code, 'bot/invalid')
+})
+
 test('group history keeps a mention linked to the same Bot after its name is reused', async (t) => {
   const host = await start(t)
   const text = '@Writer please check this.'

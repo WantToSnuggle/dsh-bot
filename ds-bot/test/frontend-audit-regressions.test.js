@@ -195,6 +195,61 @@ test('installCompiledStyles uses a single shared MutationObserver and skips scan
   }
 })
 
+test('installCompiledStyles skips recompiling unchanged sheets and catches new class names', async () => {
+  const code = await loadClientBundle("export { installCompiledStyles } from './src/client/styles.js'")
+  const mod = { exports: {} }
+  new Function('module', 'exports', 'require', code)(mod, mod.exports, () => ({}))
+  const { installCompiledStyles } = mod.exports
+  const origDoc = globalThis.document
+  const origMO = globalThis.MutationObserver
+  let sheets = [{ cssRules: [{ selectorText: '.bar_1' }] }]
+  let observerCb = null
+  const appended = []
+  globalThis.MutationObserver = class {
+    constructor(cb) { observerCb = cb }
+    observe() {}
+    disconnect() {}
+  }
+  globalThis.document = {
+    head: { appendChild(el) { el.isConnected = true; appended.push(el) } },
+    createElement() {
+      let text = ''
+      const el = {
+        dataset: {},
+        writes: 0,
+        isConnected: false,
+        get textContent() { return text },
+        set textContent(value) { text = String(value); el.writes += 1 },
+        remove() { el.isConnected = false },
+      }
+      return el
+    },
+    get styleSheets() { return sheets },
+    addEventListener() {},
+    removeEventListener() {},
+  }
+  try {
+    const off1 = installCompiledStyles('[class*="_foo"]{color:red}', 'one')
+    const style1 = appended.find(el => el.dataset.dshBot === 'one')
+    assert.match(style1.textContent, /\[class\*="_foo"\]/, 'no matching class yet keeps the fragment selector')
+    const writes1 = style1.writes
+    const off2 = installCompiledStyles('[class*="_baz"]{color:blue}', 'two')
+    assert.equal(style1.writes, writes1, 'installing another sheet with the same classes leaves old compiled CSS alone')
+    sheets = [{ cssRules: [{ selectorText: '.bar_1 ._foo_extra' }] }]
+    const off3 = installCompiledStyles('[class*="_foo"]{color:green}', 'three')
+    const style3 = appended.find(el => el.dataset.dshBot === 'three')
+    assert.match(style3.textContent, /:is\(\._foo_extra\)/)
+    observerCb([{ addedNodes: [{ dataset: {} }], removedNodes: [] }])
+    await new Promise(resolve => setTimeout(resolve, 180))
+    assert.match(style1.textContent, /:is\(\._foo_extra\)/, 'a newly loaded stylesheet class recompiles earlier entries')
+    assert.ok(style1.writes > writes1)
+    off1(); off2(); off3()
+  } finally {
+    globalThis.document = origDoc
+    globalThis.MutationObserver = origMO
+  }
+})
+
 test('isImeComposing detects both isComposing and legacy WebKit keyCode 229', async () => {
   const { isImeComposing } = await import('../src/client/enter-key.js')
   assert.equal(isImeComposing({ isComposing: true, keyCode: 13 }), true)

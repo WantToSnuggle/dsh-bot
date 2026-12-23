@@ -9,7 +9,7 @@ import { t } from './i18n.js'
 import { ChevronDownIcon, GoalIcon, MemoryIcon } from './icons.js'
 import { BotMark, toolState } from './mark.js'
 import { registerGroupReplyTarget } from './message-jump.js'
-import { lruGet, lruSet } from './memo.js'
+import { hasLayoutDocument, lruGet, lruSet } from './memo.js'
 import { postReactionIdentity } from './reaction-key.js'
 import { contentText, isScheduleChangeText, toolArgs, toolName } from './text.js'
 import { GroupFailureEvent } from './turn-error.js'
@@ -424,10 +424,7 @@ function useGroupReplyNear() {
   const ref = useRef(null)
   // Without a layout engine (JSDOM, hidden documents) there is no viewport to gate on;
   // DS Bot Desktop keeps its own virtualizer, so it never measures placeholders.
-  const [near, setNear] = useState(() => typeof IntersectionObserver !== 'function'
-    || typeof document === 'undefined'
-    || (document.documentElement?.clientHeight ?? 0) === 0
-    || document.documentElement?.dataset?.dsbDesktop !== undefined)
+  const [near, setNear] = useState(() => !hasLayoutDocument())
   useLayoutEffect(() => {
     if (near) return undefined
     const node = ref.current
@@ -571,6 +568,7 @@ export function GroupReplies({ sessionId, callId, done, content, roster, actions
   const quiet = near && view?.open === true && view.active !== true
   const quietRevision = useRoster?.(value => (quiet ? value.revision : undefined))
   const quietKey = quiet ? (quietRevision ?? roster.revision) : undefined
+  const appliedQuiet = useRef(null)
   useEffect(() => {
     if (done || !near) return undefined
     let disposed = false
@@ -617,6 +615,7 @@ export function GroupReplies({ sessionId, callId, done, content, roster, actions
     if (!near || rowsKey === undefined) return undefined
     const known = lruGet(settledRows, rowsKey)
     if (known !== undefined) { setView(known); return undefined }
+    if (quietKey !== undefined && appliedQuiet.current?.rowsKey === rowsKey && appliedQuiet.current.revision === quietKey) return undefined
     let stop = false
     let timer
     let seen = ''
@@ -632,6 +631,7 @@ export function GroupReplies({ sessionId, callId, done, content, roster, actions
         if (next !== null && Array.isArray(next?.rows)) {
           delay = 1000
           if (!next.open) lruSet(settledRows, rowsKey, next, MAX_SETTLED_ROWS)
+          else if (next.active !== true) appliedQuiet.current = { rowsKey, revision: roster.revision }
           const key = JSON.stringify(next)
           if (key !== seen) { seen = key; setView(next) }
           if (!next.open || next.active !== true) return

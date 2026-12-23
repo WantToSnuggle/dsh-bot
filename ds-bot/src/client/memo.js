@@ -29,3 +29,17 @@ export function useRosterPick(useRoster, fields) {
 }
 
 export { lruGet, lruSet } from './lru.js'
+
+// Lazy viewport gates only need to know whether this document has a comparable viewport.
+// Reading clientHeight forces layout, so a positive result is reused per document; zero
+// or desktop frames stay uncached and are rechecked on each mount.
+const layoutDocuments = new WeakSet()
+export function hasLayoutDocument() {
+  if (typeof IntersectionObserver !== 'function' || typeof document === 'undefined') return false
+  const root = document.documentElement
+  if (!root || root.dataset?.dsbDesktop !== undefined) return false
+  if (layoutDocuments.has(document)) return true
+  if ((root.clientHeight ?? 0) === 0) return false
+  layoutDocuments.add(document)
+  return true
+}

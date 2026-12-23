@@ -28996,14 +28996,19 @@ function runStatsOf(values) {
 function mainViewSessionOf(list) {
   const byId = list?.byId;
   if (!byId || typeof byId !== "object") return void 0;
+  const cached = mainViewCache.get(byId);
+  if (cached !== void 0 && byId[cached.id] === cached && (cached.retainedBy?.mainView ?? 0) > 0) return cached;
   for (const key in byId) {
     if (!Object.hasOwn(byId, key)) continue;
     const session = byId[key];
-    if ((session?.retainedBy?.mainView ?? 0) > 0) return session;
+    if ((session?.retainedBy?.mainView ?? 0) > 0) {
+      mainViewCache.set(byId, session);
+      return session;
+    }
   }
   return void 0;
 }
-var MENTION_ORIGIN, DRIVE_BACKSLASH_PATH, isEscaped, lineEnd, isBlankLine, WINDOWS_DRIVE_LINK_RE, MAX_DATE_MS, dateFormatters, clock, midnight, daysBefore, contentText, HEADER, currentPart, SCHEDULE_CHANGE_FIRST_LINE, isScheduleChangeText, stripHeader, toolName, RELAY_ROLES, isRelayContext, stepShows, stepHasReasoning, relayPart, formatTokens;
+var MENTION_ORIGIN, DRIVE_BACKSLASH_PATH, isEscaped, lineEnd, isBlankLine, WINDOWS_DRIVE_LINK_RE, MAX_DATE_MS, dateFormatters, clock, midnight, daysBefore, contentText, HEADER, currentPart, SCHEDULE_CHANGE_FIRST_LINE, isScheduleChangeText, stripHeader, toolName, RELAY_ROLES, isRelayContext, stepShows, stepHasReasoning, relayPart, formatTokens, mainViewCache;
 var init_text = __esm({
   "src/client/text.js"() {
     init_i18n();
@@ -29048,6 +29053,7 @@ var init_text = __esm({
     stepHasReasoning = (step) => (step?.blocks ?? []).some((block) => block?.kind === "reasoning" && String(block.text ?? "").trim() !== "");
     relayPart = (data, groupPart) => groupPart === void 0 || (stepHasReasoning(data) ? groupPart === "reasoning" : groupPart === "response");
     formatTokens = (count) => count >= 1e6 ? `${(count / 1e6).toFixed(1)}M` : count >= 1e3 ? `${(count / 1e3).toFixed(1)}K` : String(count);
+    mainViewCache = /* @__PURE__ */ new WeakMap();
   }
 });
 
@@ -37336,6 +37342,16 @@ function useRosterPick(useRoster, fields) {
     return roster;
   });
 }
+var layoutDocuments = /* @__PURE__ */ new WeakSet();
+function hasLayoutDocument() {
+  if (typeof IntersectionObserver !== "function" || typeof document === "undefined") return false;
+  const root = document.documentElement;
+  if (!root || root.dataset?.dsbDesktop !== void 0) return false;
+  if (layoutDocuments.has(document)) return true;
+  if ((root.clientHeight ?? 0) === 0) return false;
+  layoutDocuments.add(document);
+  return true;
+}
 
 // src/client/mark.js
 var import_react = require("react");
@@ -40498,6 +40514,45 @@ function teamActions({ call: call2, after, partFor, roster, ui, live: live2, car
     }
     return next;
   };
+  const groupRowsQueue = [];
+  let groupRowsFlushScheduled = false;
+  const groupRowsPayload = (roomId, from, to, anchor) => ({ roomId, from, ...to === void 0 ? {} : { to }, ...anchor === void 0 ? {} : { anchor } });
+  const groupRowsSingle = (item) => {
+    try {
+      return Promise.resolve(call2("group-rows", groupRowsPayload(item.roomId, item.from, item.to, item.anchor))).catch(() => null);
+    } catch {
+      return Promise.resolve(null);
+    }
+  };
+  const flushGroupRows = () => {
+    groupRowsFlushScheduled = false;
+    const pending = groupRowsQueue.splice(0);
+    if (pending.length === 0) return;
+    if (pending.length === 1) {
+      const [item] = pending;
+      void groupRowsSingle(item).then(item.resolve);
+      return;
+    }
+    let response;
+    try {
+      response = call2("group-rows-batch", { requests: pending.map((item) => groupRowsPayload(item.roomId, item.from, item.to, item.anchor)) });
+    } catch (error) {
+      response = Promise.reject(error);
+    }
+    void Promise.resolve(response).then(
+      (answer) => {
+        const results = Array.isArray(answer?.results) ? answer.results : [];
+        pending.forEach((item, index) => item.resolve(results[index] ?? null));
+      },
+      (error) => {
+        if (error?.code === "bot/not-found" && /Unknown endpoint/i.test(String(error?.message ?? ""))) {
+          for (const item of pending) void groupRowsSingle(item).then(item.resolve);
+          return;
+        }
+        for (const item of pending) item.resolve(null);
+      }
+    );
+  };
   const sectionSaves = /* @__PURE__ */ new Map();
   const saveSection = async (payload) => {
     const { id, collapsed } = payload;
@@ -41120,7 +41175,12 @@ function teamActions({ call: call2, after, partFor, roster, ui, live: live2, car
     exchangeText: (id, a, b2) => call2("exchange-text", { id, ...a !== void 0 && b2 !== void 0 ? { a, b: b2 } : {} }).catch(() => void 0),
     fileText: (file) => call2("file-text", { file }).catch(() => void 0),
     roomProgress: (roomId) => call2("room-progress", { roomId }).catch(() => []),
-    groupRows: (roomId, from, to, anchor) => call2("group-rows", { roomId, from, ...to === void 0 ? {} : { to }, ...anchor === void 0 ? {} : { anchor } }).catch(() => null),
+    groupRows: (roomId, from, to, anchor) => new Promise((resolve2) => {
+      groupRowsQueue.push({ roomId, from, to, anchor, resolve: resolve2 });
+      if (groupRowsFlushScheduled) return;
+      groupRowsFlushScheduled = true;
+      Promise.resolve().then(flushGroupRows);
+    }),
     groupRelayReplies: (sessionId, preview) => call2("group-relay-replies", { sessionId, preview }).catch(() => null),
     earlier: (sessionId, cursor, deliverables = false, signal) => call2("earlier", { sessionId, cursor: cursor ?? null, ...deliverables ? { deliverables: true } : {} }, signal),
     // Hours come back in this browser's time zone, so days start at local midnight.
@@ -44453,23 +44513,34 @@ function useMorph(box, key, { width: morphWidth = false, curve = morphWidth ? SP
     if (node !== state.node) {
       state.observer?.disconnect();
       state.releaseScroll?.();
-      const scroller2 = node && !morphWidth ? findScrollParent(node) : null;
       Object.assign(state, {
         key,
-        height: node ? node.offsetHeight : null,
-        width: node ? node.offsetWidth : null,
+        height: null,
+        width: null,
         node,
         observer: null,
-        scroller: scroller2,
-        scrollerChecked: Boolean(node),
-        releaseScroll: scroller2 ? retainScrollTracker(scroller2) : null
+        scroller: null,
+        scrollerChecked: false,
+        releaseScroll: null
       });
-      if (!node || typeof ResizeObserver !== "function") return;
+      if (!node) return;
+      const attachScroller = () => {
+        if (morphWidth || state.scrollerChecked) return;
+        state.scrollerChecked = true;
+        state.scroller = findScrollParent(node);
+        state.releaseScroll = state.scroller ? retainScrollTracker(state.scroller) : null;
+      };
+      if (typeof ResizeObserver !== "function") {
+        attachScroller();
+        state.height = node.offsetHeight;
+        state.width = node.offsetWidth;
+        return;
+      }
       state.observer = new ResizeObserver(([entry]) => {
-        if (node.dataset.morph === void 0) {
-          state.height = entry.borderBoxSize?.[0]?.blockSize ?? node.offsetHeight;
-          state.width = entry.borderBoxSize?.[0]?.inlineSize ?? node.offsetWidth;
-        }
+        if (state.node !== node || node.dataset.morph !== void 0) return;
+        attachScroller();
+        state.height = entry?.borderBoxSize?.[0]?.blockSize ?? node.offsetHeight;
+        state.width = entry?.borderBoxSize?.[0]?.inlineSize ?? node.offsetWidth;
       });
       state.observer.observe(node);
       return;
@@ -44655,6 +44726,7 @@ var sheetCache = /* @__PURE__ */ new WeakMap();
 var headObserver = null;
 var headTimer = 0;
 var headLoadAttached = false;
+var previousSheetNames = null;
 function collectSheetNames() {
   const names = /* @__PURE__ */ new Set();
   for (const sheet of document.styleSheets) {
@@ -44668,14 +44740,30 @@ function collectSheetNames() {
   }
   return names;
 }
+function sameSheetNames(a, b2) {
+  if (a.size !== b2.size) return false;
+  for (const name of a) if (!b2.has(name)) return false;
+  return true;
+}
+function currentSheetNames() {
+  const next = collectSheetNames();
+  if (previousSheetNames !== null && sameSheetNames(previousSheetNames, next)) return previousSheetNames;
+  previousSheetNames = next;
+  return next;
+}
 function flushCompiledStyles(onlyMissing = false) {
-  let names = null;
+  let entries3 = 0;
   for (const entry of compiledEntries) {
     if (entry.disposed) continue;
     if (!entry.style.isConnected) document.head.appendChild(entry.style);
-    if (onlyMissing || !entry.needsCompile) continue;
-    if (names === null) names = collectSheetNames();
+    if (!onlyMissing && entry.needsCompile) entries3 += 1;
+  }
+  if (onlyMissing || entries3 === 0) return;
+  const names = currentSheetNames();
+  for (const entry of compiledEntries) {
+    if (entry.disposed || !entry.needsCompile || entry.sheetNames === names) continue;
     const next = compileFragmentSelectors(entry.text, names);
+    entry.sheetNames = names;
     if (entry.style.textContent !== next) entry.style.textContent = next;
   }
 }
@@ -44734,10 +44822,11 @@ function installCompiledStyles(source, tag) {
   const text = scaleCss(source);
   const needsCompile = /\[class\*="_[\w-]+"\]/.test(text);
   const style = installStyles(needsCompile ? "" : text, tag);
-  const entry = { style, text, needsCompile, disposed: false };
+  const entry = { style, text, needsCompile, disposed: false, sheetNames: null };
   compiledEntries.add(entry);
   if (needsCompile) {
-    const next = compileFragmentSelectors(text, collectSheetNames());
+    entry.sheetNames = currentSheetNames();
+    const next = compileFragmentSelectors(text, entry.sheetNames);
     if (style.textContent !== next) style.textContent = next;
   }
   syncHeadWatchers();
@@ -80447,7 +80536,7 @@ function groupReplyObserveNear(node, margin2, callback) {
 }
 function useGroupReplyNear() {
   const ref = (0, import_react62.useRef)(null);
-  const [near, setNear] = (0, import_react62.useState)(() => typeof IntersectionObserver !== "function" || typeof document === "undefined" || (document.documentElement?.clientHeight ?? 0) === 0 || document.documentElement?.dataset?.dsbDesktop !== void 0);
+  const [near, setNear] = (0, import_react62.useState)(() => !hasLayoutDocument());
   (0, import_react62.useLayoutEffect)(() => {
     if (near) return void 0;
     const node = ref.current;
@@ -80593,6 +80682,7 @@ function GroupReplies({ sessionId, callId, done, content, roster, actions, useRo
   const quiet2 = near && view?.open === true && view.active !== true;
   const quietRevision = useRoster?.((value) => quiet2 ? value.revision : void 0);
   const quietKey = quiet2 ? quietRevision ?? roster.revision : void 0;
+  const appliedQuiet = (0, import_react62.useRef)(null);
   (0, import_react62.useEffect)(() => {
     if (done || !near) return void 0;
     let disposed = false;
@@ -80650,6 +80740,7 @@ function GroupReplies({ sessionId, callId, done, content, roster, actions, useRo
       setView(known);
       return void 0;
     }
+    if (quietKey !== void 0 && appliedQuiet.current?.rowsKey === rowsKey && appliedQuiet.current.revision === quietKey) return void 0;
     let stop = false;
     let timer3;
     let seen = "";
@@ -80665,6 +80756,7 @@ function GroupReplies({ sessionId, callId, done, content, roster, actions, useRo
         if (next !== null && Array.isArray(next?.rows)) {
           delay = 1e3;
           if (!next.open) lruSet(settledRows, rowsKey, next, MAX_SETTLED_ROWS);
+          else if (next.active !== true) appliedQuiet.current = { rowsKey, revision: roster.revision };
           const key = JSON.stringify(next);
           if (key !== seen) {
             seen = key;
@@ -82608,7 +82700,7 @@ var scheduleLazyCheck = (task) => {
   });
 };
 function useNearViewport(ref, { eager = false, margin: margin2 = 800 } = {}) {
-  const [near, setNear] = (0, import_react65.useState)(() => eager || typeof IntersectionObserver !== "function" || typeof document === "undefined" || (document.documentElement?.clientHeight ?? 0) === 0 || document.documentElement?.dataset?.dsbDesktop !== void 0);
+  const [near, setNear] = (0, import_react65.useState)(() => eager || !hasLayoutDocument());
   (0, import_react65.useLayoutEffect)(() => {
     if (near) return void 0;
     if (eager) {
@@ -111217,6 +111309,7 @@ function createSessionStatusSource(ctx) {
 var import_react111 = require("react");
 var import_react_dom20 = require("react-dom");
 init_i18n();
+init_text();
 var SETTINGS_ROW_CLASS = "bt-settings-row bt-host-triggerRow";
 var GENERAL_ITEM_SLOTS = [
   "settings.general.item",
@@ -111323,7 +111416,7 @@ function desktopUpdateSource(bridge3) {
   };
 }
 function onboardingActive(state) {
-  const main = Object.values(state?.byId ?? {}).find((session) => (session?.retainedBy?.mainView ?? 0) > 0);
+  const main = mainViewSessionOf(state);
   return state?.phase === "ready" && (main === void 0 || main.blank === true);
 }
 function pickStep({ steps, requested, active, completed }) {

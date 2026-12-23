@@ -504,23 +504,34 @@ export function useMorph(box, key, { width: morphWidth = false, curve = morphWid
     if (node !== state.node) {
       state.observer?.disconnect()
       state.releaseScroll?.()
-      const scroller = node && !morphWidth ? findScrollParent(node) : null
       Object.assign(state, {
         key,
-        height: node ? node.offsetHeight : null,
-        width: node ? node.offsetWidth : null,
+        height: null,
+        width: null,
         node,
         observer: null,
-        scroller,
-        scrollerChecked: Boolean(node),
-        releaseScroll: scroller ? retainScrollTracker(scroller) : null,
+        scroller: null,
+        scrollerChecked: false,
+        releaseScroll: null,
       })
-      if (!node || typeof ResizeObserver !== 'function') return
+      if (!node) return
+      const attachScroller = () => {
+        if (morphWidth || state.scrollerChecked) return
+        state.scrollerChecked = true
+        state.scroller = findScrollParent(node)
+        state.releaseScroll = state.scroller ? retainScrollTracker(state.scroller) : null
+      }
+      if (typeof ResizeObserver !== 'function') {
+        attachScroller()
+        state.height = node.offsetHeight
+        state.width = node.offsetWidth
+        return
+      }
       state.observer = new ResizeObserver(([entry]) => {
-        if (node.dataset.morph === undefined) {
-          state.height = entry.borderBoxSize?.[0]?.blockSize ?? node.offsetHeight
-          state.width = entry.borderBoxSize?.[0]?.inlineSize ?? node.offsetWidth
-        }
+        if (state.node !== node || node.dataset.morph !== undefined) return
+        attachScroller()
+        state.height = entry?.borderBoxSize?.[0]?.blockSize ?? node.offsetHeight
+        state.width = entry?.borderBoxSize?.[0]?.inlineSize ?? node.offsetWidth
       })
       state.observer.observe(node)
       return

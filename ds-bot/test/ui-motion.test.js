@@ -631,7 +631,7 @@ test('useMorph restores clamped scrollTop on collapse, uses critically damped SP
   const refs = []
   let refIdx = 0
   const { exports: client } = loadClient(
-    { window, document: window.document, getComputedStyle: window.getComputedStyle, ResizeObserver: class { observe() {} disconnect() {} } },
+    { window, document: window.document, getComputedStyle: window.getComputedStyle, ResizeObserver: class { constructor(cb) { this.cb = cb } observe(el) { this.cb([{ target: el }]) } disconnect() {} } },
     {
       useRef: (init) => { const i = refIdx++; if (!(i in refs)) refs[i] = { current: init }; return refs[i] },
       useLayoutEffect: (fn) => { layoutFn = fn },
@@ -723,6 +723,59 @@ test('useMorph restores clamped scrollTop on collapse, uses critically damped SP
   run('wide', { width: true })
   assert.equal(animateCalls.length, 1)
   assert.equal(animateCalls[0].opts.duration, client.SPRING_SHAPE.duration)
+  cleanupFn?.()
+})
+
+test('useMorph defers first-mount measurement to ResizeObserver instead of forcing layout', () => {
+  const dom = new JSDOM('<!doctype html><html><body></body></html>')
+  const { window } = dom
+  window.matchMedia = () => ({ matches: false })
+  const observers = []
+  class FakeResizeObserver {
+    constructor(cb) { this.cb = cb; observers.push(this) }
+    observe(el) { this.el = el }
+    disconnect() {}
+  }
+  let layoutFn = null
+  let cleanupFn = null
+  const refs = []
+  let refIdx = 0
+  const { exports: client } = loadClient(
+    { window, document: window.document, getComputedStyle: () => ({ overflowY: 'visible' }), ResizeObserver: FakeResizeObserver },
+    {
+      useRef: (init) => { const i = refIdx++; if (!(i in refs)) refs[i] = { current: init }; return refs[i] },
+      useLayoutEffect: (fn) => { layoutFn = fn },
+      useEffect: (fn) => { cleanupFn = fn() },
+    },
+  )
+  const card = window.document.createElement('div')
+  window.document.body.appendChild(card)
+  let cardHeight = 140
+  let heightReads = 0
+  Object.defineProperty(card, 'offsetHeight', { get: () => { heightReads += 1; return cardHeight }, configurable: true })
+  Object.defineProperty(card, 'offsetWidth', { get: () => 400, configurable: true })
+  const animations = []
+  const animateCalls = []
+  card.getAnimations = () => animations
+  card.animate = (frames, opts) => {
+    animateCalls.push({ frames, opts })
+    const anim = { id: opts.id, cancel() { animations.length = 0 } }
+    animations.push(anim)
+    return anim
+  }
+  const run = (key) => {
+    refIdx = 0
+    client.useMorph({ current: card }, key)
+    layoutFn()
+  }
+  run('open')
+  assert.equal(heightReads, 0, 'first mount waits for the ResizeObserver delivery instead of reading offsetHeight')
+  assert.equal(observers.length, 1)
+  observers[0].cb([{ target: card, borderBoxSize: [{ blockSize: 140, inlineSize: 400 }] }])
+  cardHeight = 82
+  run('closed')
+  assert.equal(animateCalls.length, 1)
+  assert.deepEqual(JSON.parse(JSON.stringify(animateCalls[0].frames)), [{ height: '140px' }, { height: '82px' }])
   cleanupFn?.()
 })
 

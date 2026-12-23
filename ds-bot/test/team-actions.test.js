@@ -198,3 +198,78 @@ test('draftInsert targets the current part through partFor', () => {
   assert.equal(ui.getSnapshot().draft.sessionId, 'current-part')
   assert.equal(ui.getSnapshot().draft.text, ' revise this ')
 })
+
+test('groupRows batches concurrent ranges into one group-rows-batch request', async () => {
+  const sent = []
+  const call = async (name, body) => {
+    sent.push([name, body])
+    if (name === 'group-rows-batch') {
+      return {
+        results: body.requests.map((request, index) => ({
+          rows: [{ botId: 'writer', text: `${request.roomId}:${request.from}:${request.to ?? ''}:${request.anchor ?? ''}:${index}` }],
+          open: false,
+          active: false,
+          speaking: [],
+        })),
+      }
+    }
+    return { rows: [], open: false, active: false, speaking: [] }
+  }
+  const actions = teamActions({ call, after: value => value, partFor: id => id, roster: createSource({}), ui: createSource({}) })
+  const results = await Promise.all([
+    actions.groupRows('r1', 10, 12),
+    actions.groupRows('r1', 20, undefined, 'anchor'),
+    actions.groupRows('r2', 30),
+  ])
+  assert.equal(sent.length, 1, 'concurrent groupRows calls share one batch request')
+  assert.deepEqual(sent[0], ['group-rows-batch', {
+    requests: [
+      { roomId: 'r1', from: 10, to: 12 },
+      { roomId: 'r1', from: 20, anchor: 'anchor' },
+      { roomId: 'r2', from: 30 },
+    ],
+  }])
+  assert.deepEqual(results.map(result => result.rows[0].text), [
+    'r1:10:12::0',
+    'r1:20::anchor:1',
+    'r2:30:::2',
+  ])
+})
+
+test('groupRows falls back to single reads only when the host lacks group-rows-batch', async () => {
+  const sent = []
+  let batchError = Object.assign(new Error('Unknown endpoint group-rows-batch'), { code: 'bot/not-found' })
+  let failSingle = false
+  const call = async (name, body) => {
+    sent.push([name, body])
+    if (name === 'group-rows-batch') throw batchError
+    if (failSingle) throw Object.assign(new Error('offline'), { code: 'NETWORK' })
+    return { rows: [{ botId: 'writer', text: `${body.roomId}:${body.from}` }], open: false, active: false, speaking: [] }
+  }
+  const actions = teamActions({ call, after: value => value, partFor: id => id, roster: createSource({}), ui: createSource({}) })
+  const fallback = await Promise.all([actions.groupRows('r1', 1), actions.groupRows('r1', 2)])
+  assert.deepEqual(sent.map(([name]) => name), ['group-rows-batch', 'group-rows', 'group-rows'])
+  assert.deepEqual(fallback.map(result => result.rows[0].text), ['r1:1', 'r1:2'])
+
+  sent.length = 0
+  batchError = Object.assign(new Error('offline'), { code: 'NETWORK' })
+  failSingle = true
+  const outage = await Promise.all([actions.groupRows('r1', 3), actions.groupRows('r1', 4)])
+  assert.deepEqual(sent.map(([name]) => name), ['group-rows-batch'], 'transport failures do not fan out into N single reads')
+  assert.deepEqual(outage, [null, null])
+})
+
+test('a single groupRows read uses the single endpoint and resolves null on failure', async () => {
+  const sent = []
+  let fail = false
+  const call = async (name, body) => {
+    sent.push([name, body])
+    if (fail) throw new Error('nope')
+    return { rows: [], open: false, active: false, speaking: [] }
+  }
+  const actions = teamActions({ call, after: value => value, partFor: id => id, roster: createSource({}), ui: createSource({}) })
+  assert.equal((await actions.groupRows('r1', 5, 6, 'a')).open, false)
+  assert.deepEqual(sent, [['group-rows', { roomId: 'r1', from: 5, to: 6, anchor: 'a' }]])
+  fail = true
+  assert.equal(await actions.groupRows('r1', 7), null)
+})

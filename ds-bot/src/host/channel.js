@@ -817,6 +817,29 @@ export function install(rt) {
   registerChannelRoutes('inbox', inboxRoutes(rt))
   registerChannelRoutes('session-recovery', sessionRecoveryRoutes(rt))
 
+  const readGroupRows = (body) => {
+    const room = rt.roomOf(body?.roomId) ?? rt.roomOf(rt.pastOwners.get(body?.roomId)?.roomId)
+    const from = Number(body?.from)
+    const to = body?.to === undefined ? undefined : Number(body.to)
+    if (room === undefined || !Number.isInteger(from) || (to !== undefined && !Number.isInteger(to))) return { rows: [], open: false, speaking: [] }
+    const view = rt.groupRowsView(room.id, from, to, typeof body?.anchor === 'string' ? body.anchor : undefined)
+    // The newest call's rows grow while the group works; who is answering shows under them.
+    const active = view.open && rt.roomActive(room.id)
+    const speaking = active ? [...rt.roomProgress.values()].filter(round => round.roomId === room.id).flatMap(round => round.slots.filter(slot => slot.status === 'speaking').map(slot => slot.id)) : []
+    return { ...view, active, speaking }
+  }
+  registerChannelRoutes('groups', {
+    'group-rows-batch': {
+      readOnly: true,
+      handler: async ({ body }) => {
+        await rt.load()
+        const requests = Array.isArray(body?.requests) ? body.requests : []
+        if (requests.length > 256) throw Object.assign(new Error('Too many group-rows requests'), { code: 'bot/invalid' })
+        return { results: requests.map(request => readGroupRows(request)) }
+      },
+    },
+  })
+
   const modelRequests = { approvalModel: 0, defaultBotModel: 0, memoryReviewModel: 0 }
 
   // A change is all or nothing: one field the host refuses leaves every other field of it
@@ -1277,15 +1300,7 @@ export function install(rt) {
         // The rows a settled round of a group chat shows, from its book.
         case 'group-rows': {
           await rt.load()
-          const room = rt.roomOf(body.roomId) ?? rt.roomOf(rt.pastOwners.get(body.roomId)?.roomId)
-          const from = Number(body.from)
-          const to = body.to === undefined ? undefined : Number(body.to)
-          if (room === undefined || !Number.isInteger(from) || (to !== undefined && !Number.isInteger(to))) return ok({ rows: [], open: false, speaking: [] })
-          const view = rt.groupRowsView(room.id, from, to, typeof body.anchor === 'string' ? body.anchor : undefined)
-          // The newest call's rows grow while the group works; who is answering shows under them.
-          const active = view.open && rt.roomActive(room.id)
-          const speaking = active ? [...rt.roomProgress.values()].filter(round => round.roomId === room.id).flatMap(round => round.slots.filter(slot => slot.status === 'speaking').map(slot => slot.id)) : []
-          return ok({ ...view, active, speaking })
+          return ok(readGroupRows(body))
         }
         case 'group-relay-replies':
           await rt.load()

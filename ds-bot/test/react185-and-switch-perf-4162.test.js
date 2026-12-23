@@ -9,6 +9,7 @@ import { createTeamStore } from '../src/client/team-core/store.js'
 import { teamActions } from '../src/client/team-core/actions.js'
 import { orderedTeamEntries, teamActivityStampsJson } from '../src/client/sidebar-order.js'
 import { mainViewSessionOf } from '../src/client/text.js'
+import { hasLayoutDocument } from '../src/client/memo.js'
 import { install as installSessionPool } from '../src/host/session-pool.js'
 
 const PLUGIN = dirname(dirname(fileURLToPath(import.meta.url)))
@@ -319,6 +320,43 @@ test('mainViewSessionOf finds the main-view session without array allocation (#4
     },
   }
   assert.equal(mainViewSessionOf(list), list.byId.s2)
+  let scans = 0
+  const counted = new Proxy(list.byId, {
+    ownKeys(target) { scans += 1; return Reflect.ownKeys(target) },
+  })
+  const countedList = { ...list, byId: counted }
+  assert.equal(mainViewSessionOf(countedList), list.byId.s2)
+  assert.equal(mainViewSessionOf(countedList), list.byId.s2)
+  assert.equal(scans, 1, 'the same session map reuses its cached main-view session')
+  list.byId.s2.retainedBy = { mainView: 0 }
+  assert.equal(mainViewSessionOf(countedList), undefined, 'losing main-view retention invalidates the cache')
+})
+
+test('hasLayoutDocument caches a positive viewport probe per document (#4162)', () => {
+  const prevIO = globalThis.IntersectionObserver
+  const prevDoc = globalThis.document
+  try {
+    globalThis.IntersectionObserver = function () {}
+    let reads = 0
+    const root = { dataset: {}, get clientHeight() { reads += 1; return 720 } }
+    globalThis.document = { documentElement: root }
+    assert.equal(hasLayoutDocument(), true)
+    assert.equal(reads, 1)
+    assert.equal(hasLayoutDocument(), true)
+    assert.equal(reads, 1, 'repeat mounts do not force another layout read')
+    root.dataset.dsbDesktop = ''
+    assert.equal(hasLayoutDocument(), false, 'desktop frames still keep their own virtualizer')
+    delete root.dataset.dsbDesktop
+    let zeroReads = 0
+    const hiddenRoot = { dataset: {}, get clientHeight() { zeroReads += 1; return 0 } }
+    globalThis.document = { documentElement: hiddenRoot }
+    assert.equal(hasLayoutDocument(), false)
+    assert.equal(hasLayoutDocument(), false)
+    assert.equal(zeroReads, 2, 'zero-height documents are rechecked instead of cached')
+  } finally {
+    globalThis.IntersectionObserver = prevIO
+    globalThis.document = prevDoc
+  }
 })
 
 test('session-pool cleanup tolerates synchronous void handle.dispose() without TypeError (#4162)', async () => {
