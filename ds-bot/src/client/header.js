@@ -367,7 +367,10 @@ export function RoomHistoryBar({ sessionId, roomId, headRef, useRoomHistory, act
       'aria-expanded': history.expanded === true,
       'data-bt-room-history-toggle': '',
       onClick: () => actions?.toggleRoomHistory?.(roomId ?? sessionId),
-    }, label),
+    }, h('span', {
+      key: history.expanded === true ? 'expanded' : 'folded',
+      className: 'bt-room-history-label',
+    }, label)),
     portal.host,
   )
 }

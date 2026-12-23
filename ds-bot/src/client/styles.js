@@ -1,7 +1,7 @@
 import { INKS } from './inks.js'
 import { DEFAULT_MASK } from './characters.js'
 import { MENTION_ORIGIN } from './text.js'
-import { SPRING_SHAPE, SPRING_SLIDE, SPRING_TAP, SPRING_STRETCH, SPRING_POP, spring } from './motion.js'
+import { SPRING_LIST, SPRING_SHAPE, SPRING_SLIDE, SPRING_TAP, SPRING_STRETCH, SPRING_POP, spring } from './motion.js'
 import { DSH_NARROW } from './frame-layout.js'
 export { installStyles, installLastStyles, installCompiledStyles } from './style-install.js'
 
@@ -1898,12 +1898,14 @@ body[data-bt-layout=flat] .bt-think{max-width:calc(var(--bt-flat-w) * 100%)}
 .bt-prog-skel{display:flex;flex-direction:column;gap:7px;justify-content:center;box-sizing:border-box;padding:4px 0;width:100%;max-width:100%;contain:layout style paint}
 .bt-prog-skel-right{align-items:flex-end}
 .bt-prog-skel-left{align-items:flex-start}
-.bt-prog-skel-bar{display:block;height:11px;max-width:100%;border-radius:6px;background:linear-gradient(90deg,var(--bt-hover) 0%,var(--bt-hover) 35%,color-mix(in srgb,var(--bt-ink) 10%,var(--bt-hover)) 50%,var(--bt-hover) 65%,var(--bt-hover) 100%);background-size:200% 100%;animation:bt-prog-sweep 1.4s ease-in-out infinite;opacity:.9}
-@keyframes bt-prog-sweep{from{background-position:200% 0}to{background-position:-200% 0}}
-.bt-prog-reveal{display:block;min-width:0;animation:bt-prog-in .18s ease-out both}
+.bt-prog-skel-bar{position:relative;overflow:hidden;display:block;height:11px;max-width:100%;border-radius:6px;background:var(--bt-hover)}
+.bt-prog-skel-bar::after{content:'';position:absolute;inset:0;background:linear-gradient(90deg,transparent 0%,var(--bt-active) 50%,transparent 100%);transform:translateX(-100%);animation:bt-prog-sweep 1.4s ease-in-out infinite}
+@keyframes bt-prog-sweep{from{transform:translateX(-100%)}to{transform:translateX(100%)}}
+.bt-prog-reveal{display:block;min-width:0;animation:bt-prog-in ${SPRING_LIST.duration}ms ${SPRING_LIST.easing} both}
 @keyframes bt-prog-in{from{opacity:0;transform:translateY(4px)}to{opacity:1;transform:none}}
-body:is([data-bt-effects=reduced],[data-bt-effects=off]) .bt-prog-skel-bar{animation:none;background:var(--bt-hover)}
-body:is([data-bt-effects=reduced],[data-bt-effects=off]) .bt-prog-reveal{animation:none}
+.bt-room-history-label{display:inline-block;animation:bt-prog-in ${SPRING_LIST.duration}ms ${SPRING_LIST.easing} both}
+body:is([data-bt-effects=reduced],[data-bt-effects=off]) :is(.bt-prog-reveal,.bt-room-history-label){animation:none}
+body:is([data-bt-effects=reduced],[data-bt-effects=off]) .bt-prog-skel-bar::after{animation:none}
 @media (prefers-reduced-motion:reduce){
 .bt-typing,.bt-typing[data-exiting]{animation-name:bt-fade-in;animation-duration:.12s;transform:none}
 .bt-typing[data-exiting]{animation-name:bt-fade-out}
@@ -1916,8 +1918,8 @@ body:is([data-bt-effects=reduced],[data-bt-effects=off]) .bt-prog-reveal{animati
 .bt-typing .bt-mark-live{will-change:auto}
 [data-bt-enter="new"]{animation:none}
 [data-bt-enter="after-collapse"]{animation:bt-fade-in .12s ease-out}
-.bt-prog-skel-bar{animation:none;background:var(--bt-hover)}
-.bt-prog-reveal{animation:bt-fade-in .12s ease-out}
+.bt-prog-skel-bar::after{animation:none}
+.bt-prog-reveal,.bt-room-history-label{animation:bt-fade-in .12s ease-out}
 }
 @keyframes bt-fade-in{from{opacity:0}to{opacity:1}}
 @keyframes bt-fade-out{from{opacity:1}to{opacity:0}}
