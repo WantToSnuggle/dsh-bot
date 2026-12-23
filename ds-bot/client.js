@@ -45436,6 +45436,15 @@ function createProgressiveController({
     const all = [...pendingTurns].filter(pending).sort((a, b2) => b2 - a);
     return all.length > 0 ? all[0] : null;
   };
+  const pendingRecentBatch = () => {
+    if (expanded) return [];
+    const turns2 = [];
+    for (let index = recentTurns.length - 1; index >= 0; index -= 1) {
+      const turn = recentTurns[index];
+      if (pendingTurns.has(turn) && !activeTurns.has(turn)) turns2.push(turn);
+    }
+    return turns2;
+  };
   const scrollMetrics = (scroller) => {
     const top = Number(scroller.scrollTop) || 0;
     const height = Number(scroller.scrollHeight) || 0;
@@ -45623,7 +45632,7 @@ function createProgressiveController({
         cancelRestore();
       }
     }
-    if (batchCancel && selectNextTurn() !== queuedTurn) {
+    if (batchCancel && expanded && selectNextTurn() !== queuedTurn) {
       cancelBatch();
       syncScheduler();
       return;
@@ -45767,14 +45776,24 @@ function createProgressiveController({
     if (!started || !state.active || !state.ready || fallback || !plan) return;
     const queued = queuedTurn;
     queuedTurn = null;
-    const next = Number.isInteger(queued) && pendingTurns.has(queued) && !activeTurns.has(queued) ? queued : selectNextTurn();
-    if (!Number.isInteger(next)) {
+    const queuedValid = Number.isInteger(queued) && pendingTurns.has(queued) && !activeTurns.has(queued);
+    let turns2;
+    if (!expanded) {
+      turns2 = pendingRecentBatch();
+      if (turns2.length === 0 && queuedValid) turns2 = [queued];
+    } else {
+      const next = queuedValid ? queued : selectNextTurn();
+      turns2 = Number.isInteger(next) ? [next] : [];
+    }
+    if (turns2.length === 0) {
       syncScheduler();
       return;
     }
     const snap = captureScroll();
-    activeTurns.add(next);
-    pendingTurns.delete(next);
+    for (const turn of turns2) {
+      activeTurns.add(turn);
+      pendingTurns.delete(turn);
+    }
     if (pendingTurns.size === 0) markMountHold();
     publishState();
     queueRestore(snap);
@@ -46168,7 +46187,7 @@ function gateProgressive(Component3, kind = "node") {
     }
     if (decision === "reveal") {
       return (0, import_react3.createElement)("div", {
-        className: "bt-prog-reveal",
+        className: "bt-prog-reveal bt-prog-in",
         "data-bt-progressive-reveal": kind
       }, (0, import_react3.createElement)(Component3, props));
     }
@@ -48889,10 +48908,10 @@ body[data-bt-layout=flat] .bt-think{max-width:calc(var(--bt-flat-w) * 100%)}
 .bt-prog-skel-bar{position:relative;overflow:hidden;display:block;height:11px;max-width:100%;border-radius:6px;background:var(--bt-hover)}
 .bt-prog-skel-bar::after{content:'';position:absolute;inset:0;background:linear-gradient(90deg,transparent 0%,var(--bt-active) 50%,transparent 100%);transform:translateX(-100%);animation:bt-prog-sweep 1.4s ease-in-out infinite}
 @keyframes bt-prog-sweep{from{transform:translateX(-100%)}to{transform:translateX(100%)}}
-.bt-prog-reveal{display:block;min-width:0;animation:bt-prog-in ${SPRING_LIST.duration}ms ${SPRING_LIST.easing} both}
+.bt-prog-reveal,.bt-prog-in{display:block;min-width:0;animation:bt-prog-in ${SPRING_LIST.duration}ms ${SPRING_LIST.easing} both}
 @keyframes bt-prog-in{from{opacity:0;transform:translateY(4px)}to{opacity:1;transform:none}}
 .bt-room-history-label{display:inline-block;animation:bt-prog-in ${SPRING_LIST.duration}ms ${SPRING_LIST.easing} both}
-body:is([data-bt-effects=reduced],[data-bt-effects=off]) :is(.bt-prog-reveal,.bt-room-history-label){animation:none}
+body:is([data-bt-effects=reduced],[data-bt-effects=off]) :is(.bt-prog-reveal,.bt-prog-in,.bt-room-history-label){animation:none}
 body:is([data-bt-effects=reduced],[data-bt-effects=off]) .bt-prog-skel-bar::after{animation:none}
 @media (prefers-reduced-motion:reduce){
 .bt-typing,.bt-typing[data-exiting]{animation-name:bt-fade-in;animation-duration:.12s;transform:none}
@@ -48907,7 +48926,7 @@ body:is([data-bt-effects=reduced],[data-bt-effects=off]) .bt-prog-skel-bar::afte
 [data-bt-enter="new"]{animation:none}
 [data-bt-enter="after-collapse"]{animation:bt-fade-in .12s ease-out}
 .bt-prog-skel-bar::after{animation:none}
-.bt-prog-reveal,.bt-room-history-label{animation:bt-fade-in .12s ease-out}
+.bt-prog-reveal,.bt-prog-in,.bt-room-history-label{animation:bt-fade-in .12s ease-out}
 }
 @keyframes bt-fade-in{from{opacity:0}to{opacity:1}}
 @keyframes bt-fade-out{from{opacity:1}to{opacity:0}}

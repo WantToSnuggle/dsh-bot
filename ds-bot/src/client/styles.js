@@ -1901,10 +1901,10 @@ body[data-bt-layout=flat] .bt-think{max-width:calc(var(--bt-flat-w) * 100%)}
 .bt-prog-skel-bar{position:relative;overflow:hidden;display:block;height:11px;max-width:100%;border-radius:6px;background:var(--bt-hover)}
 .bt-prog-skel-bar::after{content:'';position:absolute;inset:0;background:linear-gradient(90deg,transparent 0%,var(--bt-active) 50%,transparent 100%);transform:translateX(-100%);animation:bt-prog-sweep 1.4s ease-in-out infinite}
 @keyframes bt-prog-sweep{from{transform:translateX(-100%)}to{transform:translateX(100%)}}
-.bt-prog-reveal{display:block;min-width:0;animation:bt-prog-in ${SPRING_LIST.duration}ms ${SPRING_LIST.easing} both}
+.bt-prog-reveal,.bt-prog-in{display:block;min-width:0;animation:bt-prog-in ${SPRING_LIST.duration}ms ${SPRING_LIST.easing} both}
 @keyframes bt-prog-in{from{opacity:0;transform:translateY(4px)}to{opacity:1;transform:none}}
 .bt-room-history-label{display:inline-block;animation:bt-prog-in ${SPRING_LIST.duration}ms ${SPRING_LIST.easing} both}
-body:is([data-bt-effects=reduced],[data-bt-effects=off]) :is(.bt-prog-reveal,.bt-room-history-label){animation:none}
+body:is([data-bt-effects=reduced],[data-bt-effects=off]) :is(.bt-prog-reveal,.bt-prog-in,.bt-room-history-label){animation:none}
 body:is([data-bt-effects=reduced],[data-bt-effects=off]) .bt-prog-skel-bar::after{animation:none}
 @media (prefers-reduced-motion:reduce){
 .bt-typing,.bt-typing[data-exiting]{animation-name:bt-fade-in;animation-duration:.12s;transform:none}
@@ -1919,7 +1919,7 @@ body:is([data-bt-effects=reduced],[data-bt-effects=off]) .bt-prog-skel-bar::afte
 [data-bt-enter="new"]{animation:none}
 [data-bt-enter="after-collapse"]{animation:bt-fade-in .12s ease-out}
 .bt-prog-skel-bar::after{animation:none}
-.bt-prog-reveal,.bt-room-history-label{animation:bt-fade-in .12s ease-out}
+.bt-prog-reveal,.bt-prog-in,.bt-room-history-label{animation:bt-fade-in .12s ease-out}
 }
 @keyframes bt-fade-in{from{opacity:0}to{opacity:1}}
 @keyframes bt-fade-out{from{opacity:1}to{opacity:0}}

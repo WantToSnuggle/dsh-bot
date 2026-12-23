@@ -495,6 +495,15 @@ export function createProgressiveController({
     const all = [...pendingTurns].filter(pending).sort((a, b) => b - a)
     return all.length > 0 ? all[0] : null
   }
+  const pendingRecentBatch = () => {
+    if (expanded) return []
+    const turns = []
+    for (let index = recentTurns.length - 1; index >= 0; index -= 1) {
+      const turn = recentTurns[index]
+      if (pendingTurns.has(turn) && !activeTurns.has(turn)) turns.push(turn)
+    }
+    return turns
+  }
   const scrollMetrics = (scroller) => {
     const top = Number(scroller.scrollTop) || 0
     const height = Number(scroller.scrollHeight) || 0
@@ -669,7 +678,7 @@ export function createProgressiveController({
         cancelRestore()
       }
     }
-    if (batchCancel && selectNextTurn() !== queuedTurn) {
+    if (batchCancel && expanded && selectNextTurn() !== queuedTurn) {
       cancelBatch()
       syncScheduler()
       return
@@ -813,16 +822,24 @@ export function createProgressiveController({
     if (!started || !state.active || !state.ready || fallback || !plan) return
     const queued = queuedTurn
     queuedTurn = null
-    const next = Number.isInteger(queued) && pendingTurns.has(queued) && !activeTurns.has(queued)
-      ? queued
-      : selectNextTurn()
-    if (!Number.isInteger(next)) {
+    const queuedValid = Number.isInteger(queued) && pendingTurns.has(queued) && !activeTurns.has(queued)
+    let turns
+    if (!expanded) {
+      turns = pendingRecentBatch()
+      if (turns.length === 0 && queuedValid) turns = [queued]
+    } else {
+      const next = queuedValid ? queued : selectNextTurn()
+      turns = Number.isInteger(next) ? [next] : []
+    }
+    if (turns.length === 0) {
       syncScheduler()
       return
     }
     const snap = captureScroll()
-    activeTurns.add(next)
-    pendingTurns.delete(next)
+    for (const turn of turns) {
+      activeTurns.add(turn)
+      pendingTurns.delete(turn)
+    }
     if (pendingTurns.size === 0) markMountHold()
     publishState()
     queueRestore(snap)
@@ -1216,7 +1233,7 @@ export function gateProgressive(Component, kind = 'node') {
     }
     if (decision === 'reveal') {
       return h('div', {
-        className: 'bt-prog-reveal',
+        className: 'bt-prog-reveal bt-prog-in',
         'data-bt-progressive-reveal': kind,
       }, h(Component, props))
     }
