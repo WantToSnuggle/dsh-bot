@@ -45183,14 +45183,17 @@ function createProgressiveController({
   let restoreTimer = null;
   let pendingSnap = null;
   let scrollAttached = false;
+  let gesturesAttached = false;
   let stickyBottom = false;
   let scrollSampled = false;
   let lastScrollTop = null;
+  let externalIntentAt = null;
   let resizeObserver = null;
   let observedContent = null;
   let pointerDrag = false;
   let touchScrolling = false;
   let cleanup = null;
+  const EXTERNAL_INTENT_MS = 400;
   const subscriptions = [];
   const readRoster3 = () => {
     try {
@@ -45274,15 +45277,15 @@ function createProgressiveController({
     restoreTimer = null;
     pendingSnap = null;
   };
-  const detachScroll = () => {
-    if (scrollAttached && doc && typeof doc.removeEventListener === "function") {
+  const detachGestures = () => {
+    if (gesturesAttached && doc && typeof doc.removeEventListener === "function") {
       for (const [type, listener] of [
-        ["scroll", onScroll],
         ["wheel", onWheel],
         ["keydown", onKeyDown],
         ["pointerdown", onPointerDown],
         ["pointerup", onPointerRelease],
         ["pointercancel", onPointerRelease],
+        ["click", onClick],
         ["touchmove", onTouchMove],
         ["touchend", onTouchRelease],
         ["touchcancel", onTouchRelease]
@@ -45293,7 +45296,7 @@ function createProgressiveController({
         }
       }
     }
-    scrollAttached = false;
+    gesturesAttached = false;
     if (resizeObserver) {
       try {
         resizeObserver.disconnect?.();
@@ -45302,11 +45305,22 @@ function createProgressiveController({
       resizeObserver = null;
     }
     observedContent = null;
+    pointerDrag = false;
+    touchScrolling = false;
+  };
+  const detachScroll = () => {
+    if (scrollAttached && doc && typeof doc.removeEventListener === "function") {
+      try {
+        doc.removeEventListener("scroll", onScroll, true);
+      } catch {
+      }
+    }
+    scrollAttached = false;
+    detachGestures();
     stickyBottom = false;
     scrollSampled = false;
     lastScrollTop = null;
-    pointerDrag = false;
-    touchScrolling = false;
+    externalIntentAt = null;
   };
   const resetProgress = () => {
     cancelBatch();
@@ -45454,12 +45468,15 @@ function createProgressiveController({
     const metrics = scrollMetrics(scroller);
     if (jumpActive()) {
       stickyBottom = false;
+      scrollSampled = true;
     } else if (!scrollSampled) {
-      stickyBottom = metrics.gap <= nearBottomTolerance(metrics.client);
+      if (metrics.gap <= nearBottomTolerance(metrics.client)) {
+        stickyBottom = true;
+        scrollSampled = true;
+      }
     } else if (!stickyBottom) {
       stickyBottom = metrics.gap <= 4;
     }
-    scrollSampled = true;
     lastScrollTop = metrics.top;
     const atBottom = !jumpActive() && stickyBottom;
     let anchor = null;
@@ -45523,6 +45540,34 @@ function createProgressiveController({
       cancelRestore();
     }
   };
+  const externalIntentActive = () => externalIntentAt !== null && now3() - externalIntentAt <= EXTERNAL_INTENT_MS;
+  const externalControlTarget = (target2) => {
+    if (!target2 || typeof target2.closest !== "function") return false;
+    if (editableTarget(target2)) return false;
+    const scroller = scrollerElement();
+    if (!scroller || typeof scroller.contains !== "function") return false;
+    try {
+      if (!scroller.contains(target2)) return false;
+    } catch {
+      return false;
+    }
+    const flow = typeof doc?.querySelector === "function" ? doc.querySelector("[data-bt-flow],[data-chat-flow]") : null;
+    if (flow && typeof flow.contains === "function") {
+      try {
+        if (flow.contains(target2) || target2 === flow) return false;
+      } catch {
+        return false;
+      }
+    }
+    try {
+      return target2.closest('button, a[href], [role="button"], [role="link"], [role="tab"], [role="option"], [role="menuitem"], summary') !== null;
+    } catch {
+      return false;
+    }
+  };
+  const noteExternalIntent = (event) => {
+    if (externalControlTarget(event?.target)) externalIntentAt = now3();
+  };
   const targetInScroller = (event, scroller) => {
     const target2 = event?.target;
     if (!target2 || target2 === scroller || typeof scroller.contains !== "function") return true;
@@ -45544,16 +45589,28 @@ function createProgressiveController({
     const scroller = scrollerElement();
     if (scroller) {
       const metrics = scrollMetrics(scroller);
-      if (!scrollSampled && !jumpActive()) {
+      const movedUp = lastScrollTop !== null && metrics.top < lastScrollTop - 2 && metrics.gap > 2;
+      const explicitLeave = movedUp && (pointerDrag || touchScrolling || externalIntentActive());
+      if (explicitLeave) {
+        externalIntentAt = null;
+        releaseSticky();
+        lastScrollTop = metrics.top;
+      } else if (!scrollSampled && !jumpActive()) {
         if (metrics.gap <= nearBottomTolerance(metrics.client)) {
           captureScroll();
           if (stickyBottom) pinBottom(scroller);
+        } else {
+          lastScrollTop = metrics.top;
         }
       } else {
-        const movedUp = scrollSampled && lastScrollTop !== null && metrics.top < lastScrollTop - 2 && metrics.gap > 2;
         if (movedUp && (pointerDrag || touchScrolling)) releaseSticky();
         lastScrollTop = metrics.top;
-        if (stickyBottom && !jumpActive() && metrics.gap > 2) pinBottom(scroller);
+        if (stickyBottom && !jumpActive() && metrics.gap > 2) {
+          pinBottom(scroller);
+        } else if (!stickyBottom && scrollSampled && !jumpActive() && metrics.gap <= 4) {
+          stickyBottom = true;
+          pinBottom(scroller);
+        }
       }
     }
     if (pendingSnap && pendingSnap.scroller) {
@@ -45591,8 +45648,16 @@ function createProgressiveController({
   };
   const onPointerDown = (event) => {
     const scroller = scrollerElement();
-    if (!scroller || event?.target !== scroller) return;
-    pointerDrag = true;
+    if (!scroller) return;
+    if (event?.target === scroller) {
+      pointerDrag = true;
+      return;
+    }
+    noteExternalIntent(event);
+  };
+  const onClick = (event) => {
+    if (!scrollerElement()) return;
+    noteExternalIntent(event);
   };
   const onPointerRelease = () => {
     pointerDrag = false;
@@ -45648,25 +45713,35 @@ function createProgressiveController({
     if (needed) {
       if (!scrollAttached && doc && typeof doc.addEventListener === "function") {
         try {
-          for (const [type, listener] of [
-            ["scroll", onScroll],
-            ["wheel", onWheel],
-            ["keydown", onKeyDown],
-            ["pointerdown", onPointerDown],
-            ["pointerup", onPointerRelease],
-            ["pointercancel", onPointerRelease],
-            ["touchmove", onTouchMove],
-            ["touchend", onTouchRelease],
-            ["touchcancel", onTouchRelease]
-          ]) doc.addEventListener(type, listener, true);
+          doc.addEventListener("scroll", onScroll, true);
           scrollAttached = true;
         } catch {
           scrollAttached = false;
         }
       }
       if (scrollAttached) {
-        attachResizeObserver();
-        refreshObservedContent();
+        if (!gesturesAttached && doc && typeof doc.addEventListener === "function") {
+          try {
+            for (const [type, listener] of [
+              ["wheel", onWheel],
+              ["keydown", onKeyDown],
+              ["pointerdown", onPointerDown],
+              ["pointerup", onPointerRelease],
+              ["pointercancel", onPointerRelease],
+              ["click", onClick],
+              ["touchmove", onTouchMove],
+              ["touchend", onTouchRelease],
+              ["touchcancel", onTouchRelease]
+            ]) doc.addEventListener(type, listener, true);
+            gesturesAttached = true;
+          } catch {
+            gesturesAttached = false;
+          }
+        }
+        if (gesturesAttached) {
+          attachResizeObserver();
+          refreshObservedContent();
+        }
         if (!scrollSampled && !jumpActive()) {
           const scroller = scrollerElement();
           if (scroller) {
@@ -45678,8 +45753,8 @@ function createProgressiveController({
           }
         }
       }
-    } else if (scrollAttached || resizeObserver) {
-      detachScroll();
+    } else if (gesturesAttached || resizeObserver) {
+      detachGestures();
     }
   };
   const markMountHold = () => {
