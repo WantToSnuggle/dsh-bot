@@ -1,4 +1,5 @@
 import { createElement as h } from 'react'
+import { findMessageRow, hasGroupReplyTarget } from './message-jump.js'
 import { createSource } from './sources.js'
 
 export const ROOM_HISTORY_KEEP = 5
@@ -64,9 +65,11 @@ export function roomHistoryPlan(snapshot, keep = ROOM_HISTORY_KEEP) {
   }
   const seen = new Set()
   const turns = []
+  const allTurns = new Set()
   for (const node of candidates) {
-    if (!isVisibleChatNode(node)) continue
     const turn = chatNodeTurn(node)
+    if (Number.isInteger(turn)) allTurns.add(turn)
+    if (!isVisibleChatNode(node)) continue
     if (!Number.isInteger(turn) || seen.has(turn)) continue
     seen.add(turn)
     turns.push(turn)
@@ -74,11 +77,21 @@ export function roomHistoryPlan(snapshot, keep = ROOM_HISTORY_KEEP) {
   const split = Math.max(0, turns.length - limit)
   const older = turns.slice(0, split)
   const recentTurns = turns.slice(split)
-  const hiddenTurns = older.length > 0 ? new Set(older) : EMPTY_TURN_SET
+  let hiddenTurns = EMPTY_TURN_SET
+  if (older.length > 0) {
+    const hidden = new Set(older)
+    if (recentTurns.length > 0) {
+      const cutoff = recentTurns[0]
+      for (const turn of allTurns) {
+        if (turn < cutoff) hidden.add(turn)
+      }
+    }
+    hiddenTurns = hidden
+  }
   return {
     totalTurns: turns.length,
     hiddenTurns,
-    hiddenCount: older.length,
+    hiddenCount: hiddenTurns.size,
     foldable: older.length > 0,
     recentTurns,
   }
@@ -121,6 +134,7 @@ export function createRoomHistoryController({
   now = () => Date.now(),
   targetTimeoutMs = 3000,
   pendingTtlMs = 10000,
+  pendingProbeMs = 150,
   setTimeout: setTimer = globalThis.setTimeout,
   clearTimeout: clearTimer = globalThis.clearTimeout,
 } = {}) {
@@ -138,6 +152,7 @@ export function createRoomHistoryController({
   let readyDeadline = 0
   let pending = null
   let pendingTimer = null
+  let pendingProbeTimer = null
   let probeTarget = false
   let recentTurns = []
   let cleanup = null
@@ -170,6 +185,8 @@ export function createRoomHistoryController({
     pending = null
     if (pendingTimer !== null && pendingTimer !== undefined) clearTimer(pendingTimer)
     pendingTimer = null
+    if (pendingProbeTimer !== null && pendingProbeTimer !== undefined) clearTimer(pendingProbeTimer)
+    pendingProbeTimer = null
   }
   const unbindTarget = () => {
     if (typeof targetOff === 'function') {
@@ -262,6 +279,53 @@ export function createRoomHistoryController({
     applyMarkers()
   }
 
+  const targetOfInfo = info => ({
+    sessionId: info.sessionId,
+    ...(Array.isArray(info.sessionIds) && info.sessionIds.length > 0 ? { sessionIds: info.sessionIds } : {}),
+    ...(info.role !== undefined ? { role: info.role } : {}),
+    ...(info.group ? { group: true } : {}),
+    messageId: info.messageId,
+  })
+  const targetMountedInRecent = (info) => {
+    if (!info?.messageId || !doc || typeof doc.querySelectorAll !== 'function') return false
+    const target = targetOfInfo(info)
+    if (findMessageRow(doc, target)) return true
+    return hasGroupReplyTarget(target)
+  }
+  const hasTargetSessionDom = (info) => {
+    if (!doc || typeof doc.querySelectorAll !== 'function') return false
+    const allowed = new Set([state.sessionId, info.sessionId].filter(Boolean))
+    for (const row of doc.querySelectorAll('[data-bt-message-session]')) {
+      if (allowed.has(row.getAttribute('data-bt-message-session'))) return true
+    }
+    return false
+  }
+  const expandPending = () => {
+    clearPending()
+    if (!state.expanded) {
+      expanded = true
+      publish({ ...state, expanded: true })
+    }
+  }
+  const probePending = (info) => {
+    pendingProbeTimer = null
+    if (pending !== info) return
+    if (!state.active || !state.ready || state.roomId !== info.roomId) return
+    if (targetMountedInRecent(info)) { clearPending(); return }
+    if (hasTargetSessionDom(info)) { expandPending(); return }
+    const remaining = info.probeDeadline - now()
+    if (remaining <= 0) { expandPending(); return }
+    pendingProbeTimer = setTimer(() => probePending(info), Math.min(30, remaining))
+  }
+  const evaluatePendingTarget = (info) => {
+    if (targetMountedInRecent(info)) { clearPending(); return }
+    if (hasTargetSessionDom(info)) { expandPending(); return }
+    if (!Number.isFinite(info.probeDeadline)) info.probeDeadline = now() + pendingProbeMs
+    if (pendingProbeTimer === null || pendingProbeTimer === undefined) {
+      pendingProbeTimer = setTimer(() => probePending(info), 0)
+    }
+  }
+
   const syncOnce = () => {
     const activeMain = readMain()
     const sessionChanged = activeMain !== boundMain
@@ -321,9 +385,12 @@ export function createRoomHistoryController({
     recentTurns = plan?.recentTurns ?? []
 
     const nextHidden = plan && plan.hiddenCount > 0 ? plan.hiddenTurns : EMPTY_TURN_SET
-    if (pending && (pending.sessionId === activeMain || pending.roomId === roomId)) {
-      const inRecent = Number.isInteger(pending.turn) && recentTurns.includes(pending.turn)
-      if (!inRecent) expanded = true
+    const pendingMatch = pending && (pending.sessionId === activeMain || pending.roomId === roomId)
+    if (pendingMatch && Number.isInteger(pending.turn)) {
+      if (!recentTurns.includes(pending.turn)) expanded = true
+      clearPending()
+    } else if (pendingMatch && !pending.messageId) {
+      expanded = true
       clearPending()
     }
     const hiddenTurns = sameTurns(state.hiddenTurns, nextHidden) ? state.hiddenTurns : nextHidden
@@ -338,6 +405,9 @@ export function createRoomHistoryController({
       foldable: nextHidden.size > 0,
       totalTurns: plan?.totalTurns ?? 0,
     })
+    if (pendingMatch && pending?.messageId && !Number.isInteger(pending.turn)) {
+      evaluatePendingTarget(pending)
+    }
   }
 
   function sync() {
@@ -374,10 +444,15 @@ export function createRoomHistoryController({
     const roomId = room.id ?? sessionId
     const turn = Number.isInteger(jump?.turn) ? jump.turn : null
     const messageId = typeof jump?.messageId === 'string' && jump.messageId !== '' ? jump.messageId : null
+    const sessionIds = Array.isArray(jump?.sessionIds) && jump.sessionIds.length > 0 ? jump.sessionIds : undefined
+    const role = jump?.role
+    const group = jump?.group === true
+    const info = { sessionId, roomId, turn, messageId, sessionIds, role, group }
     const activeMatch = state.active && state.ready && state.roomId === roomId
     if (activeMatch) {
       clearPending()
-      const inRecent = turn !== null && recentTurns.includes(turn)
+      const inRecent = turn !== null ? recentTurns.includes(turn)
+        : messageId !== null ? targetMountedInRecent(info) : false
       if (!inRecent && !state.expanded) {
         expanded = true
         publish({ ...state, expanded: true })
@@ -385,17 +460,14 @@ export function createRoomHistoryController({
       return expanded
     }
     clearPending()
-    const info = {
-      sessionId,
-      roomId,
-      turn,
-      messageId,
+    const next = {
+      ...info,
       fromSession: boundMain,
       expiresAt: now() + pendingTtlMs,
     }
-    pending = info
+    pending = next
     pendingTimer = setTimer(() => {
-      if (pending === info) clearPending()
+      if (pending === next) clearPending()
     }, pendingTtlMs)
     return false
   }

@@ -17,11 +17,11 @@ export function registerGroupReplyTarget(entry) {
 
 // A lazy GroupReplies range owns every line from its start up to the next anchor,
 // so the highest matching start below the target is the round that can contain it.
-export function revealGroupReplyTarget(target) {
+function matchingGroupReplyTargets(target) {
   const match = typeof target?.messageId === 'string' ? LAZY_TARGET_ID.exec(target.messageId) : null
-  if (!match) return null
+  if (!match) return []
   const seq = Number(match[1])
-  if (!Number.isSafeInteger(seq)) return null
+  if (!Number.isSafeInteger(seq)) return []
   const allowedSessions = Array.isArray(target.sessionIds) && target.sessionIds.length > 0
     ? new Set([target.sessionId, ...target.sessionIds])
     : new Set([target.sessionId])
@@ -38,6 +38,15 @@ export function revealGroupReplyTarget(target) {
       matches.push(entry)
     }
   }
+  return matches
+}
+
+export function hasGroupReplyTarget(target) {
+  return matchingGroupReplyTargets(target).length > 0
+}
+
+export function revealGroupReplyTarget(target) {
+  const matches = matchingGroupReplyTargets(target)
   if (matches.length === 0) return null
   const pending = []
   for (const entry of matches) {
@@ -79,6 +88,13 @@ const normalized = text => String(text ?? '').replace(/\s+/g, '').toLowerCase()
 const rowMatchesMessageId = (row, messageId) => row.getAttribute('data-bt-message-id') === messageId
   || (row.getAttribute('data-bt-message-ids')?.split(' ').includes(messageId) ?? false)
 
+const rowHiddenByFold = (row) => {
+  for (let at = row; at; at = at.parentElement) {
+    if (typeof at.hasAttribute === 'function' && at.hasAttribute('data-bt-room-collapsed')) return true
+  }
+  return false
+}
+
 export function findMessageRow(root, { sessionId, sessionIds, turn, snippet, synthetic, role, group, messageId }, allowFallback = true) {
   const selector = messageId ? '[data-bt-message-id]'
     : synthetic ? '[data-bt-message-session]' : `[data-bt-message-turn="${turn}"]`
@@ -87,6 +103,7 @@ export function findMessageRow(root, { sessionId, sessionIds, turn, snippet, syn
     : null
   const rows = [...(root?.querySelectorAll(selector) ?? [])]
     .filter((row) => {
+      if (rowHiddenByFold(row)) return false
       const rowSession = row.getAttribute('data-bt-message-session')
       return allowedSessions ? allowedSessions.has(rowSession) : rowSession === sessionId
     })

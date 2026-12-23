@@ -18,7 +18,7 @@ import {
   roomHistoryPlan,
   turnTailTurn,
 } from '../src/client/room-history.js'
-import { findMessageRow, messageJumpTarget } from '../src/client/message-jump.js'
+import { findMessageRow, jumpToMessageThroughHistory, messageJumpTarget, registerGroupReplyTarget } from '../src/client/message-jump.js'
 import { createSource } from '../src/client/sources.js'
 
 const PLUGIN = dirname(dirname(fileURLToPath(import.meta.url)))
@@ -82,6 +82,40 @@ test('room history plan keeps the latest five visible turns and ignores non-visi
   assert.equal(chatNodeTurn({ data: { turn: 4 } }), 4)
   assert.equal(turnTailTurn({ turn: 6 }), 6)
   assert.equal(turnTailTurn(6), 6)
+})
+
+test('older command-only turns fold together with the older visible turns', (t) => {
+  const commandSnapshot = {
+    order: ['c1', 'u2', 'u3', 'u4', 'u5', 'u6', 'u7'],
+    nodes: {
+      get: (key) => ({
+        c1: {
+          kind: 'command',
+          visibility: 'visible',
+          data: { name: 'permission' },
+          location: { kind: 'turn', turn: { turn: 1 } },
+        },
+        u2: node(2),
+        u3: node(3),
+        u4: node(4),
+        u5: node(5),
+        u6: node(6),
+        u7: node(7),
+      }[key]),
+    },
+  }
+  const plan = roomHistoryPlan(commandSnapshot)
+  assert.equal(plan.totalTurns, 6)
+  assert.equal(plan.hiddenCount, 2)
+  assert.deepEqual(Array.from(plan.hiddenTurns).sort((a, b) => a - b), [1, 2])
+  assert.deepEqual(plan.recentTurns, [3, 4, 5, 6, 7])
+
+  const env = makeController({ turns: [1, 2, 3, 4, 5, 6, 7], snapshot: commandSnapshot })
+  t.after(() => { env.stop(); env.dom.window.close() })
+  assert.equal(env.controller.source.getSnapshot().hiddenCount, 2)
+  assert.ok(env.document.querySelector('[data-chat-turn="1"]').hasAttribute('data-bt-room-collapsed'))
+  assert.ok(env.document.querySelector('[data-chat-turn="2"]').hasAttribute('data-bt-room-collapsed'))
+  assert.equal(env.document.querySelector('[data-chat-turn="3"]').hasAttribute('data-bt-room-collapsed'), false)
 })
 
 test('room history decision gates hidden and pending turns but leaves non-groups and tails intact', () => {
@@ -157,6 +191,7 @@ const setupDom = (turns = [1, 2, 3, 4, 5, 6, 7, 8]) => {
 const makeController = ({
   main = 'room-1',
   turns = [1, 2, 3, 4, 5, 6, 7, 8],
+  snapshot = null,
   targetFor = null,
   targetTimeoutMs = 200,
   pendingTtlMs = 5000,
@@ -165,7 +200,7 @@ const makeController = ({
   const { dom, document, roster } = setupDom(turns)
   const sessions = createSource({})
   const surface = createSource({ mode: 'bot' })
-  const target = createSource(snapshotOf(turns))
+  const target = createSource(snapshot ?? snapshotOf(turns))
   let mainId = main
   const controller = createRoomHistoryController({
     mainView: () => mainId,
@@ -190,6 +225,12 @@ const makeController = ({
     controller,
     stop,
     setMain: (id) => { mainId = id },
+  }
+}
+
+const useLineMessageIds = (document) => {
+  for (const row of document.querySelectorAll('[data-bt-message-id]')) {
+    row.setAttribute('data-bt-message-id', `line:${row.getAttribute('data-bt-message-turn')}`)
   }
 }
 
@@ -287,6 +328,166 @@ test('jump into a folded room auto-expands hidden history while a recent hit sta
   env.setMain('room-1')
   env.sessions.set({})
   assert.equal(controller.source.getSnapshot().expanded, false, 'switching away and back restores the folded default')
+})
+
+test('messageId-only View result jump stays folded in the latest five turns and locates the row', async (t) => {
+  const env = makeController()
+  t.after(() => { env.stop(); env.dom.window.close() })
+  const { controller, document } = env
+  useLineMessageIds(document)
+  env.dom.window.HTMLElement.prototype.scrollIntoView = () => {}
+  const jump = messageJumpTarget('room-1', {
+    group: true,
+    role: 'response',
+    messageId: 'line:7',
+    sessionIds: ['room-1', 'room-2'],
+  })
+  assert.equal(jump.turn, undefined)
+  assert.equal(controller.expandFor('room-1', jump), false)
+  assert.equal(controller.source.getSnapshot().expanded, false)
+  assert.equal(document.querySelectorAll('[data-bt-room-collapsed]').length, 3)
+  assert.ok(findMessageRow(document, jump))
+  const outcomes = []
+  const cancel = jumpToMessageThroughHistory(document, jump, () => 'room-1', () => true, null, {
+    settleMs: 0,
+    onFinished: outcome => outcomes.push(outcome),
+  })
+  t.after(cancel)
+  await delay(30)
+  assert.deepEqual(outcomes, ['found'])
+  assert.equal(controller.source.getSnapshot().expanded, false)
+  assert.ok(document.querySelector('[data-bt-message-id="line:7"]').classList.contains('bt-message-jump'))
+
+  const older = messageJumpTarget('room-1', {
+    group: true,
+    role: 'response',
+    messageId: 'line:2',
+    sessionIds: ['room-1', 'room-2'],
+  })
+  assert.equal(controller.expandFor('room-1', older), true)
+  assert.equal(controller.source.getSnapshot().expanded, true)
+  assert.equal(document.querySelectorAll('[data-bt-room-collapsed]').length, 0)
+  assert.ok(findMessageRow(document, older))
+  const olderOutcomes = []
+  const cancelOlder = jumpToMessageThroughHistory(document, older, () => 'room-1', () => true, null, {
+    settleMs: 0,
+    onFinished: outcome => olderOutcomes.push(outcome),
+  })
+  t.after(cancelOlder)
+  await delay(30)
+  assert.deepEqual(olderOutcomes, ['found'])
+})
+
+test('cross-session pending messageId-only jump keeps recent targets folded and expands older ones', async (t) => {
+  for (const scenario of [
+    { messageId: 'line:7', expanded: false },
+    { messageId: 'line:2', expanded: true },
+  ]) {
+    const env = makeController({ main: 'bot-1' })
+    t.after(() => { env.stop(); env.dom.window.close() })
+    useLineMessageIds(env.document)
+    const jump = messageJumpTarget('room-1', {
+      group: true,
+      role: 'response',
+      messageId: scenario.messageId,
+      sessionIds: ['room-1', 'room-2'],
+    })
+    assert.equal(env.controller.expandFor('room-1', jump), false)
+    env.setMain('room-1')
+    env.sessions.set({})
+    const ready = env.controller.source.getSnapshot()
+    assert.equal(ready.ready, true)
+    assert.equal(ready.expanded, scenario.expanded, scenario.messageId)
+    if (scenario.expanded) {
+      assert.equal(env.document.querySelectorAll('[data-bt-room-collapsed]').length, 0)
+    } else {
+      assert.equal(env.document.querySelectorAll('[data-bt-room-collapsed]').length, 3)
+      await delay(30)
+      assert.equal(env.controller.source.getSnapshot().expanded, false)
+    }
+    assert.ok(findMessageRow(env.document, jump))
+  }
+})
+
+test('a messageId-only jump into a mounted lazy GroupReplies range stays folded', (t) => {
+  const env = makeController()
+  useLineMessageIds(env.document)
+  env.document.querySelector('[data-bt-message-id="line:7"]').remove()
+  let activated = 0
+  const off = registerGroupReplyTarget({
+    sessionId: 'room-1',
+    from: 7,
+    to: 7,
+    activate: () => {
+      activated += 1
+      return Promise.resolve()
+    },
+  })
+  t.after(() => { off(); env.stop(); env.dom.window.close() })
+  const jump = messageJumpTarget('room-1', {
+    group: true,
+    role: 'response',
+    messageId: 'line:7',
+    sessionIds: ['room-1', 'room-2'],
+  })
+  assert.equal(env.controller.expandFor('room-1', jump), false)
+  assert.equal(env.controller.source.getSnapshot().expanded, false)
+  assert.equal(activated, 0, 'probing the mounted range does not wake it by itself')
+})
+
+test('cross-session pending messageId-only jump stays folded until a recent target is ruled out', async (t) => {
+  const recentEnv = makeController({ main: 'bot-1', pendingProbeMs: 60 })
+  t.after(() => { recentEnv.stop(); recentEnv.dom.window.close() })
+  useLineMessageIds(recentEnv.document)
+  const recentFlow = recentEnv.document.getElementById('flow')
+  for (const row of recentFlow.querySelectorAll('[data-chat-turn]')) row.remove()
+  const recentJump = messageJumpTarget('room-1', {
+    group: true,
+    role: 'response',
+    messageId: 'line:7',
+    sessionIds: ['room-1', 'room-2'],
+  })
+  assert.equal(recentEnv.controller.expandFor('room-1', recentJump), false)
+  recentEnv.setMain('room-1')
+  recentEnv.sessions.set({})
+  const ready = recentEnv.controller.source.getSnapshot()
+  assert.equal(ready.ready, true)
+  assert.equal(ready.expanded, false)
+  assert.equal(ready.foldable, true)
+  const row = recentEnv.document.createElement('div')
+  row.setAttribute('data-chat-turn', '7')
+  const bubble = recentEnv.document.createElement('div')
+  bubble.setAttribute('data-bt-message-session', 'room-1')
+  bubble.setAttribute('data-bt-message-turn', '7')
+  bubble.setAttribute('data-bt-message-role', 'response')
+  bubble.setAttribute('data-bt-message-id', 'line:7')
+  row.appendChild(bubble)
+  recentFlow.appendChild(row)
+  await delay(30)
+  assert.equal(recentEnv.controller.source.getSnapshot().expanded, false)
+  bubble.remove()
+  await delay(100)
+  assert.equal(recentEnv.controller.source.getSnapshot().expanded, false, 'a resolved recent hit clears pending instead of expanding later')
+
+  const missingEnv = makeController({ main: 'bot-1', pendingProbeMs: 40 })
+  t.after(() => { missingEnv.stop(); missingEnv.dom.window.close() })
+  useLineMessageIds(missingEnv.document)
+  const missingFlow = missingEnv.document.getElementById('flow')
+  for (const row of missingFlow.querySelectorAll('[data-chat-turn]')) row.remove()
+  const olderJump = messageJumpTarget('room-1', {
+    group: true,
+    role: 'response',
+    messageId: 'line:2',
+    sessionIds: ['room-1', 'room-2'],
+  })
+  assert.equal(missingEnv.controller.expandFor('room-1', olderJump), false)
+  missingEnv.setMain('room-1')
+  missingEnv.sessions.set({})
+  assert.equal(missingEnv.controller.source.getSnapshot().ready, true)
+  assert.equal(missingEnv.controller.source.getSnapshot().expanded, false, 'a freshly ready room starts folded before the target is ruled out')
+  await delay(120)
+  assert.equal(missingEnv.controller.source.getSnapshot().expanded, true)
+  assert.equal(missingEnv.document.querySelectorAll('[data-bt-room-collapsed]').length, 0)
 })
 
 test('a jump target older than the loaded window stays expanded as history pages arrive', (t) => {
