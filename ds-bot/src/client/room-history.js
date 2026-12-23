@@ -135,6 +135,7 @@ export function createRoomHistoryController({
   targetTimeoutMs = 3000,
   pendingTtlMs = 10000,
   pendingProbeMs = 150,
+  mountPending,
   setTimeout: setTimer = globalThis.setTimeout,
   clearTimeout: clearTimer = globalThis.clearTimeout,
 } = {}) {
@@ -300,6 +301,10 @@ export function createRoomHistoryController({
     }
     return false
   }
+  const isMountPending = (info) => {
+    if (typeof mountPending !== 'function') return false
+    try { return mountPending(info) === true } catch { return false }
+  }
   const expandPending = () => {
     clearPending()
     if (!state.expanded) {
@@ -312,6 +317,11 @@ export function createRoomHistoryController({
     if (pending !== info) return
     if (!state.active || !state.ready || state.roomId !== info.roomId) return
     if (targetMountedInRecent(info)) { clearPending(); return }
+    if (isMountPending(info)) {
+      info.probeDeadline = now() + pendingProbeMs
+      pendingProbeTimer = setTimer(() => probePending(info), 30)
+      return
+    }
     if (hasTargetSessionDom(info)) { expandPending(); return }
     const remaining = info.probeDeadline - now()
     if (remaining <= 0) { expandPending(); return }
@@ -319,6 +329,13 @@ export function createRoomHistoryController({
   }
   const evaluatePendingTarget = (info) => {
     if (targetMountedInRecent(info)) { clearPending(); return }
+    if (isMountPending(info)) {
+      info.probeDeadline = now() + pendingProbeMs
+      if (pendingProbeTimer === null || pendingProbeTimer === undefined) {
+        pendingProbeTimer = setTimer(() => probePending(info), 30)
+      }
+      return
+    }
     if (hasTargetSessionDom(info)) { expandPending(); return }
     if (!Number.isFinite(info.probeDeadline)) info.probeDeadline = now() + pendingProbeMs
     if (pendingProbeTimer === null || pendingProbeTimer === undefined) {
@@ -454,6 +471,20 @@ export function createRoomHistoryController({
       const inRecent = turn !== null ? recentTurns.includes(turn)
         : messageId !== null ? targetMountedInRecent(info) : false
       if (!inRecent && !state.expanded) {
+        if (turn === null && messageId !== null && isMountPending(info)) {
+          const next = {
+            ...info,
+            fromSession: boundMain,
+            expiresAt: now() + pendingTtlMs,
+            probeDeadline: now() + pendingProbeMs,
+          }
+          pending = next
+          pendingTimer = setTimer(() => {
+            if (pending === next) clearPending()
+          }, pendingTtlMs)
+          evaluatePendingTarget(next)
+          return expanded
+        }
         expanded = true
         publish({ ...state, expanded: true })
       }

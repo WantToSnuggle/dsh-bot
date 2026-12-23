@@ -1,0 +1,913 @@
+import { createElement as h } from 'react'
+import { bareToolName } from '../shared/meta-tools.js'
+import { estimateBubbleSize } from './lazy-render.js'
+import { chatNodeTurn, isVisibleChatNode, ROOM_HISTORY_KEEP, roomHistoryDecision, roomHistoryPlan, turnTailTurn } from './room-history.js'
+import { createSource } from './sources.js'
+import { contentText } from './text.js'
+import { CARD_TOOLS, EVENT_TOOLS } from './transcript-compaction.js'
+
+export const PROGRESSIVE_VIEWPORT_MARGIN = 640
+export const PROGRESSIVE_MOUNT_HOLD_MS = 120
+export const PROGRESSIVE_TARGET_TIMEOUT_MS = 3000
+export const PROGRESSIVE_SKELETON_MAX_HEIGHT = 1200
+
+const EMPTY_TURN_SET = new Set()
+const selectRoomShow = () => 'show'
+const selectProgressiveShow = () => 'show'
+
+export const EMPTY_PROGRESSIVE = Object.freeze({
+  active: false,
+  sessionId: null,
+  roomId: null,
+  ready: false,
+  fallback: false,
+  expanded: false,
+  hiddenTurns: EMPTY_TURN_SET,
+  activeTurns: EMPTY_TURN_SET,
+  pendingCount: 0,
+})
+
+export function progressivePlan(snapshot, keep = ROOM_HISTORY_KEEP) {
+  const history = roomHistoryPlan(snapshot, keep)
+  if (!snapshot || !history) return null
+  const nodes = snapshot.nodes
+  const keyByTurn = new Map()
+  const turnByKey = new Map()
+  const nodesByTurn = new Map()
+  const seen = new Set()
+  const turns = []
+  const candidates = []
+  if (Array.isArray(snapshot.order) && typeof nodes?.get === 'function') {
+    for (const key of snapshot.order) {
+      let node
+      try { node = nodes.get(key) } catch { node = undefined }
+      if (node === undefined || node === null) continue
+      candidates.push({ key, node })
+      const turn = chatNodeTurn(node)
+      if (Number.isInteger(turn)) {
+        if (!keyByTurn.has(turn)) keyByTurn.set(turn, key)
+        if (key !== undefined && key !== null) turnByKey.set(String(key), turn)
+      }
+    }
+  } else if (typeof nodes?.values === 'function') {
+    try {
+      for (const node of nodes.values()) {
+        if (node === undefined || node === null) continue
+        candidates.push({ key: undefined, node })
+      }
+    } catch { /* snapshot still loading */ }
+  }
+  for (const { node } of candidates) {
+    const turn = chatNodeTurn(node)
+    if (!Number.isInteger(turn)) continue
+    let bucket = nodesByTurn.get(turn)
+    if (bucket === undefined) {
+      bucket = []
+      nodesByTurn.set(turn, bucket)
+    }
+    bucket.push(node)
+    if (!isVisibleChatNode(node) || seen.has(turn)) continue
+    seen.add(turn)
+    turns.push(turn)
+  }
+  const rankByTurn = new Map()
+  for (let index = 0; index < turns.length; index += 1) rankByTurn.set(turns[index], index)
+  return {
+    turns,
+    rankByTurn,
+    keyByTurn,
+    turnByKey,
+    nodesByTurn,
+    recentTurns: history.recentTurns,
+    hiddenTurns: history.hiddenTurns,
+    hiddenCount: history.hiddenCount,
+  }
+}
+
+function nodeIsLive(node, kind) {
+  if (!node || typeof node !== 'object') return false
+  if (node.kind === 'assistant-step' || kind === 'assistant') return node.data?.status === 'running'
+  if (node.kind === 'tool-call' || kind === 'tool') {
+    const root = node.data?.root
+    if (!root || typeof root !== 'object') return false
+    if (root.kind === 'tool-result' || root.phase === 'result' || root.status === 'settled') return false
+    if (root.phase === 'start' || root.status === 'running' || root.kind === 'tool-call') return true
+    if (Array.isArray(root.calls) && root.calls.some(call => call && call.kind !== 'tool-result' && call.phase !== 'result')) return true
+    return false
+  }
+  return false
+}
+
+export function isLiveNode(node, kind = 'node') {
+  return nodeIsLive(node, kind)
+}
+
+export function progressiveDecision(state, sessionId, node, kind = 'node', turnOverride) {
+  if (!state?.active) return 'show'
+  if (state.sessionId !== sessionId && state.roomId !== sessionId) {
+    return typeof sessionId === 'string' && sessionId !== '' ? 'skeleton' : 'show'
+  }
+  const turn = turnOverride !== undefined
+    ? turnOverride
+    : kind === 'tail' ? turnTailTurn(node) : chatNodeTurn(node)
+  if (!Number.isInteger(turn)) return 'show'
+  if (!state.expanded && state.hiddenTurns?.has?.(turn)) return 'hide'
+  if (state.fallback === true) return 'show'
+  if (nodeIsLive(node, kind)) return 'show'
+  if (!state.ready) return 'skeleton'
+  return state.activeTurns?.has?.(turn) ? 'show' : 'skeleton'
+}
+
+const clampHeight = height => Math.max(0, Math.min(PROGRESSIVE_SKELETON_MAX_HEIGHT, Math.round(height)))
+const lineCountFor = height => Math.max(1, Math.min(3, Math.round(height / 70)))
+
+function nodeText(node) {
+  const data = node?.data
+  if (!data || typeof data !== 'object') return ''
+  if (typeof data.content === 'string') return data.content
+  if (Array.isArray(data.content)) return contentText(data.content)
+  if (Array.isArray(data.blocks)) {
+    return data.blocks
+      .filter(block => block && typeof block === 'object' && (block.kind === 'text' || block.type === 'text') && typeof block.text === 'string')
+      .map(block => block.text)
+      .join('\n')
+  }
+  return typeof data.text === 'string' ? data.text : ''
+}
+
+function toolNameOf(node) {
+  const root = node?.data?.root
+  const raw = root?.name ?? root?.call?.name ?? root?.tool ?? node?.data?.name ?? ''
+  return bareToolName(raw).toLowerCase()
+}
+
+export function progressiveSkeleton(node, kind = 'node') {
+  const nodeKind = node?.kind
+  if (kind === 'tool' || nodeKind === 'tool-call') {
+    const root = node?.data?.root
+    if (root === undefined || root === null || typeof root !== 'object') {
+      return { align: 'left', height: 0, width: 0, lines: 0, kind }
+    }
+    const name = toolNameOf(node)
+    const settled = root.kind === 'tool-result' || root.phase === 'result' || root.status === 'settled'
+    let height = settled ? 40 : 44
+    if (name === 'group_relay') height = 160
+    else if (name === 'show_view' || name === 'browser_handoff' || name === 'computer_handoff' || name === 'open_canvas' || name === 'open_reader' || name === 'mail_send') height = 132
+    else if (name === 'ask_user' || name === 'ask_user_question' || name === 'request_secret' || name === 'request_connector') height = 112
+    else if (CARD_TOOLS.has(name)) height = 104
+    else if (EVENT_TOOLS.has(name)) height = 64
+    const clamped = clampHeight(height)
+    return { align: 'left', height: clamped, width: 360, lines: lineCountFor(clamped), kind }
+  }
+  if (kind === 'user' || nodeKind === 'user' || nodeKind === 'steering') {
+    const text = nodeText(node)
+    const size = estimateBubbleSize(text, { folded: false })
+    const height = clampHeight(Math.max(34, size.height + 4))
+    return { align: 'right', height, width: Math.max(120, Math.min(460, size.width)), lines: lineCountFor(height), kind: 'user' }
+  }
+  if (kind === 'question' || nodeKind === 'question-reply') {
+    const height = clampHeight(96)
+    return { align: 'left', height, width: 420, lines: 2, kind }
+  }
+  if (kind === 'failure' || nodeKind === 'turn-error') {
+    const height = clampHeight(104)
+    return { align: 'left', height, width: 420, lines: 2, kind }
+  }
+  if (kind === 'trigger' || nodeKind === 'turn-trigger') {
+    const source = node?.data?.source
+    if (source?.kind === 'bot' && source.handoff === true) {
+      return { align: 'left', height: 38, width: 260, lines: 1, kind }
+    }
+    if (source?.kind === 'bot' && typeof source.role === 'string' && source.role !== 'kickoff' && source.role !== 'room' && source.role !== 'goal' && source.role !== 'task-handoff' && source.role !== 'handback') {
+      const size = estimateBubbleSize(nodeText(node), { folded: false })
+      const height = clampHeight(Math.max(38, size.height + 4))
+      return { align: 'left', height, width: Math.max(120, Math.min(460, size.width)), lines: lineCountFor(height), kind }
+    }
+    return { align: 'left', height: 28, width: 240, lines: 1, kind }
+  }
+  const text = nodeText(node)
+  const size = estimateBubbleSize(text, { folded: false })
+  const height = clampHeight(Math.max(36, size.height + 4))
+  return { align: 'left', height, width: Math.max(120, Math.min(560, size.width)), lines: lineCountFor(height), kind }
+}
+
+export function ProgressiveSkeleton({ plan, kind }) {
+  const height = plan?.height ?? 36
+  if (height <= 0) return null
+  const lines = Math.max(1, Math.min(3, plan?.lines ?? 1))
+  const width = Math.max(80, plan?.width ?? 240)
+  const bars = []
+  for (let index = 0; index < lines; index += 1) {
+    const ratio = lines === 1 ? 1 : index === lines - 1 ? 0.56 : 0.84
+    bars.push(h('span', {
+      key: index,
+      className: 'bt-prog-skel-bar',
+      style: { width: `${Math.round(width * ratio)}px` },
+    }))
+  }
+  return h('div', {
+    className: `bt-prog-skel bt-prog-skel-${plan?.align === 'right' ? 'right' : 'left'} bt-prog-skel-${kind || 'node'}`,
+    'data-bt-progressive-skeleton': kind || 'node',
+    'aria-hidden': 'true',
+    style: { minHeight: `${height}px` },
+  }, bars)
+}
+
+const sameTurns = (a, b) => a === b || (a.size === b.size && Array.from(a).every(turn => b.has(turn)))
+
+export function createProgressiveController({
+  mainView,
+  sessions,
+  roster,
+  surface,
+  roomHistory,
+  targetFor,
+  document: doc = globalThis.document,
+  keep = ROOM_HISTORY_KEEP,
+  now = () => Date.now(),
+  targetTimeoutMs = PROGRESSIVE_TARGET_TIMEOUT_MS,
+  mountHoldMs = PROGRESSIVE_MOUNT_HOLD_MS,
+  viewportMargin = PROGRESSIVE_VIEWPORT_MARGIN,
+  setTimeout: setTimer = globalThis.setTimeout,
+  clearTimeout: clearTimer = globalThis.clearTimeout,
+  requestAnimationFrame: raf = globalThis.requestAnimationFrame,
+  cancelAnimationFrame: cancelRaf = globalThis.cancelAnimationFrame,
+} = {}) {
+  const source = createSource(EMPTY_PROGRESSIVE)
+  let state = EMPTY_PROGRESSIVE
+  let started = false
+  let syncing = false
+  let rerun = false
+  let boundMain = undefined
+  let opening = null
+  let openingFrom = undefined
+  let target = null
+  let targetOff = null
+  let retryTimer = null
+  let readyDeadline = 0
+  let plan = null
+  let activeTurns = new Set()
+  let pendingTurns = new Set()
+  let hiddenTurns = EMPTY_TURN_SET
+  let expanded = false
+  let recentTurns = []
+  let knownTurns = new Set()
+  let latestTurn = null
+  let fallback = false
+  let jump = null
+  let jumpPending = false
+  let mountHoldUntil = 0
+  let batchCancel = null
+  let restoreTimer = null
+  let pendingSnap = null
+  let scrollAttached = false
+  let cleanup = null
+  const subscriptions = []
+
+  const readRoster = () => {
+    try { return roster?.getSnapshot?.() ?? null } catch { return null }
+  }
+  const readMode = () => {
+    try { return surface?.getSnapshot?.()?.mode } catch { return undefined }
+  }
+  const readMain = () => {
+    try {
+      const id = typeof mainView === 'function' ? mainView() : undefined
+      return typeof id === 'string' && id !== '' ? id : null
+    } catch { return null }
+  }
+  const readRoomHistory = () => {
+    try { return typeof roomHistory?.getSnapshot === 'function' ? roomHistory.getSnapshot() : null } catch { return null }
+  }
+  const stopRetry = () => {
+    if (retryTimer !== null && retryTimer !== undefined) clearTimer(retryTimer)
+    retryTimer = null
+  }
+  const scheduleRetry = () => {
+    if (retryTimer !== null && retryTimer !== undefined) return
+    retryTimer = setTimer(() => {
+      retryTimer = null
+      sync()
+    }, 80)
+  }
+  const unbindTarget = () => {
+    if (typeof targetOff === 'function') {
+      try { targetOff() } catch { /* listener already disposed */ }
+    }
+    targetOff = null
+    target = null
+  }
+  const bindChatTarget = (sessionId) => {
+    let next
+    try { next = typeof targetFor === 'function' ? targetFor(sessionId) : undefined } catch { next = undefined }
+    if (!next || typeof next.getSnapshot !== 'function') next = null
+    if (next === target) return
+    unbindTarget()
+    target = next
+    if (target && typeof target.subscribe === 'function') {
+      try { targetOff = target.subscribe(() => sync()) } catch { targetOff = null }
+    }
+  }
+  const cancelBatch = () => {
+    if (batchCancel) {
+      const cancel = batchCancel
+      batchCancel = null
+      cancel()
+    }
+  }
+  const cancelRestore = () => {
+    if (restoreTimer !== null && restoreTimer !== undefined) clearTimer(restoreTimer)
+    restoreTimer = null
+    pendingSnap = null
+  }
+  const detachScroll = () => {
+    if (scrollAttached && doc && typeof doc.removeEventListener === 'function') {
+      try { doc.removeEventListener('scroll', onScroll, true) } catch { /* already detached */ }
+    }
+    scrollAttached = false
+  }
+  const resetProgress = () => {
+    cancelBatch()
+    cancelRestore()
+    detachScroll()
+    activeTurns = new Set()
+    pendingTurns = new Set()
+    knownTurns = new Set()
+    hiddenTurns = EMPTY_TURN_SET
+    recentTurns = []
+    expanded = false
+    latestTurn = null
+    plan = null
+    fallback = false
+    mountHoldUntil = 0
+  }
+  const resetAll = () => {
+    resetProgress()
+    stopRetry()
+    jump = null
+    jumpPending = false
+    opening = null
+    state = EMPTY_PROGRESSIVE
+    source.set(state)
+  }
+
+  const publishState = () => {
+    const activeSet = activeTurns.size > 0 ? new Set(activeTurns) : EMPTY_TURN_SET
+    const next = {
+      active: true,
+      sessionId: state.sessionId,
+      roomId: state.roomId,
+      ready: state.ready,
+      fallback: state.fallback,
+      expanded,
+      hiddenTurns,
+      activeTurns: sameTurns(state.activeTurns, activeSet) ? state.activeTurns : activeSet,
+      pendingCount: pendingTurns.size,
+    }
+    if (
+      state.active === next.active
+      && state.sessionId === next.sessionId
+      && state.roomId === next.roomId
+      && state.ready === next.ready
+      && state.fallback === next.fallback
+      && state.expanded === next.expanded
+      && state.hiddenTurns === next.hiddenTurns
+      && state.activeTurns === next.activeTurns
+      && state.pendingCount === next.pendingCount
+      && sameTurns(state.hiddenTurns, next.hiddenTurns)
+      && sameTurns(state.activeTurns, next.activeTurns)
+    ) return
+    source.set(next)
+    state = next
+  }
+  const scrollerElement = () => {
+    if (!doc || typeof doc.querySelector !== 'function') return null
+    return doc.querySelector('[data-bt-scroll],[data-conversation-scroll]') ?? null
+  }
+  const flowElements = () => {
+    if (!doc || typeof doc.querySelectorAll !== 'function') return []
+    return doc.querySelectorAll('[data-bt-flow-key],[data-chat-flow-key],[data-chat-turn]')
+  }
+  const turnForElement = (element, activePlan) => {
+    if (!element || !activePlan) return undefined
+    const flowKey = element.getAttribute?.('data-bt-flow-key') ?? element.getAttribute?.('data-chat-flow-key')
+    if (flowKey !== null && flowKey !== undefined && activePlan.turnByKey.has(String(flowKey))) {
+      return activePlan.turnByKey.get(String(flowKey))
+    }
+    const raw = element.getAttribute?.('data-chat-turn')
+    if (raw === null || raw === undefined || String(raw).trim() === '') return undefined
+    const turn = Number(raw)
+    return Number.isInteger(turn) ? turn : undefined
+  }
+  const viewportTurnMap = () => {
+    const result = new Map()
+    if (!doc || !plan) return result
+    const scroller = scrollerElement()
+    let bounds = null
+    if (scroller && typeof scroller.getBoundingClientRect === 'function') {
+      try { bounds = scroller.getBoundingClientRect() } catch { bounds = null }
+    }
+    const top = bounds ? bounds.top - viewportMargin : -Infinity
+    const bottom = bounds ? bounds.bottom + viewportMargin : Infinity
+    let order = 0
+    for (const element of flowElements()) {
+      const turn = turnForElement(element, plan)
+      if (Number.isInteger(turn) && pendingTurns.has(turn) && !result.has(turn)) {
+        let visible = true
+        if (bounds && typeof element.getBoundingClientRect === 'function') {
+          try {
+            const rect = element.getBoundingClientRect()
+            visible = rect.bottom >= top && rect.top <= bottom
+          } catch { visible = true }
+        }
+        if (visible) result.set(turn, order)
+      }
+      order += 1
+    }
+    return result
+  }
+  const selectNextTurn = () => {
+    if (!plan || pendingTurns.size === 0) return null
+    const pending = activeTurn => pendingTurns.has(activeTurn) && !activeTurns.has(activeTurn)
+    const jumpTurn = jump?.turn
+    if (Number.isInteger(jumpTurn) && pending(jumpTurn)) return jumpTurn
+    const visible = viewportTurnMap()
+    const visibleTurns = [...visible.keys()].filter(pending).sort((a, b) => b - a)
+    if (visibleTurns.length > 0) return visibleTurns[0]
+    if (jumpPending) {
+      const all = [...pendingTurns].filter(pending).sort((a, b) => b - a)
+      if (all.length > 0) return all[0]
+    }
+    const recent = recentTurns.filter(pending)
+    if (recent.length > 0) return recent[recent.length - 1]
+    return null
+  }
+  const captureScroll = () => {
+    const scroller = scrollerElement()
+    if (!scroller) return null
+    const top = Number(scroller.scrollTop) || 0
+    const scrollHeight = Number(scroller.scrollHeight) || 0
+    const clientHeight = Number(scroller.clientHeight) || 0
+    const atBottom = scrollHeight - top - clientHeight <= 4
+    let anchor = null
+    if (!atBottom && typeof scroller.getBoundingClientRect === 'function') {
+      try {
+        const bounds = scroller.getBoundingClientRect()
+        for (const element of flowElements()) {
+          if (typeof element.getBoundingClientRect !== 'function') continue
+          const rect = element.getBoundingClientRect()
+          if (rect.bottom > bounds.top + 1) {
+            anchor = { element, top: rect.top }
+            break
+          }
+        }
+      } catch { anchor = null }
+    }
+    return { scroller, top, scrollHeight, atBottom, anchor, cancelled: false }
+  }
+  const restoreScroll = (snap) => {
+    if (!snap || snap.cancelled) return
+    const scroller = snap.scroller
+    if (!scroller) return
+    if (snap.atBottom) {
+      const distance = (Number(scroller.scrollHeight) || 0) - (Number(scroller.scrollTop) || 0) - (Number(scroller.clientHeight) || 0)
+      if (distance > 2) scroller.scrollTop = scroller.scrollHeight
+      return
+    }
+    if (snap.anchor?.element && snap.anchor.element.isConnected !== false && typeof snap.anchor.element.getBoundingClientRect === 'function') {
+      const rect = snap.anchor.element.getBoundingClientRect()
+      const delta = rect.top - snap.anchor.top
+      if (Math.abs(delta) > 1) scroller.scrollTop = (Number(scroller.scrollTop) || 0) + delta
+      return
+    }
+    const currentHeight = Number(scroller.scrollHeight) || 0
+    if (Math.abs((Number(scroller.scrollTop) || 0) - snap.top) <= 2 && currentHeight !== snap.scrollHeight) {
+      scroller.scrollTop = snap.top + (currentHeight - snap.scrollHeight)
+    }
+  }
+  const queueRestore = (snap) => {
+    cancelRestore()
+    if (!snap) return
+    pendingSnap = snap
+    restoreTimer = setTimer(() => {
+      restoreTimer = null
+      if (pendingSnap === snap) {
+        pendingSnap = null
+        restoreScroll(snap)
+      }
+    }, 0)
+  }
+
+  const onScroll = () => {
+    if (pendingSnap && pendingSnap.scroller) {
+      const top = Number(pendingSnap.scroller.scrollTop) || 0
+      if (Math.abs(top - pendingSnap.top) > 2) {
+        pendingSnap.cancelled = true
+        cancelRestore()
+      }
+    }
+    syncScheduler()
+  }
+  const syncScrollListener = (needed) => {
+    if (needed && !scrollAttached && doc && typeof doc.addEventListener === 'function') {
+      try {
+        doc.addEventListener('scroll', onScroll, true)
+        scrollAttached = true
+      } catch { scrollAttached = false }
+    } else if (!needed && scrollAttached) {
+      detachScroll()
+    }
+  }
+  const markMountHold = () => {
+    if (mountHoldMs > 0) mountHoldUntil = now() + mountHoldMs
+  }
+
+  const runBatch = () => {
+    if (!started || !state.active || !state.ready || fallback || !plan) return
+    const next = selectNextTurn()
+    if (!Number.isInteger(next)) {
+      syncScheduler()
+      return
+    }
+    const snap = captureScroll()
+    activeTurns.add(next)
+    pendingTurns.delete(next)
+    if (pendingTurns.size === 0) markMountHold()
+    publishState()
+    queueRestore(snap)
+    syncScheduler()
+  }
+  const scheduleBatch = () => {
+    if (batchCancel || !started) return
+    let cancelled = false
+    let rafId = null
+    let timerId = null
+    const fire = () => {
+      if (cancelled) return
+      batchCancel = null
+      runBatch()
+    }
+    const queueTimer = () => {
+      if (typeof setTimer !== 'function') return
+      timerId = setTimer(() => {
+        timerId = null
+        if (cancelled) return
+        fire()
+      }, 0)
+    }
+    batchCancel = () => {
+      cancelled = true
+      if (rafId !== null && rafId !== undefined && typeof cancelRaf === 'function') {
+        try { cancelRaf(rafId) } catch { /* frame already ran */ }
+      }
+      if (timerId !== null && timerId !== undefined) clearTimer(timerId)
+    }
+    if (typeof raf === 'function') {
+      try {
+        rafId = raf(() => {
+          rafId = null
+          if (cancelled) return
+          queueTimer()
+        })
+      } catch {
+        rafId = null
+        queueTimer()
+      }
+    } else {
+      queueTimer()
+    }
+  }
+  const syncScheduler = () => {
+    if (!state.active || !state.ready || fallback) {
+      cancelBatch()
+      syncScrollListener(false)
+      return
+    }
+    const hasPending = pendingTurns.size > 0
+    if (!hasPending) {
+      cancelBatch()
+      syncScrollListener(false)
+      return
+    }
+    syncScrollListener(true)
+    if (selectNextTurn() !== null) scheduleBatch()
+    else cancelBatch()
+  }
+
+  const syncOnce = () => {
+    const main = readMain()
+    let activeMain = main
+    if (opening !== null) {
+      if (main === opening) opening = null
+      else if (main === openingFrom) activeMain = opening
+      else opening = null
+    }
+    const sessionChanged = activeMain !== boundMain
+    if (sessionChanged) {
+      boundMain = activeMain
+      const keepSession = state.active && state.sessionId === activeMain
+      if (!keepSession) {
+        resetProgress()
+      } else {
+        cancelBatch()
+        cancelRestore()
+        detachScroll()
+        plan = null
+        readyDeadline = now() + targetTimeoutMs
+      }
+      stopRetry()
+      unbindTarget()
+    }
+    const mode = readMode()
+    const rosterSnap = readRoster()
+    const enabled = mode === undefined || mode === 'bot'
+    const room = activeMain && enabled ? rosterSnap?.roomsById?.[activeMain] : undefined
+    if (!room) {
+      resetAll()
+      return
+    }
+    const roomId = room.id ?? activeMain
+    if (!state.active || state.sessionId !== activeMain || state.roomId !== roomId) {
+      resetProgress()
+      jump = null
+      jumpPending = false
+      state = {
+        active: true,
+        sessionId: activeMain,
+        roomId,
+        ready: false,
+        fallback: false,
+        expanded: false,
+        hiddenTurns: EMPTY_TURN_SET,
+        activeTurns: EMPTY_TURN_SET,
+        pendingCount: 0,
+      }
+      source.set(state)
+      readyDeadline = now() + targetTimeoutMs
+    }
+    bindChatTarget(activeMain)
+    let snapshot
+    if (target) {
+      try { snapshot = target.getSnapshot() } catch { snapshot = undefined }
+    }
+    const nextPlan = snapshot === undefined || snapshot === null ? null : progressivePlan(snapshot, keep)
+    if (nextPlan === null) {
+      if (now() < readyDeadline) {
+        fallback = false
+        publishState()
+        scheduleRetry()
+        return
+      }
+      stopRetry()
+      cancelBatch()
+      cancelRestore()
+      detachScroll()
+      fallback = true
+      plan = null
+      pendingTurns = new Set()
+      activeTurns = new Set()
+      hiddenTurns = EMPTY_TURN_SET
+      state = { ...state, ready: true, fallback: true, expanded: false, hiddenTurns: EMPTY_TURN_SET, activeTurns: EMPTY_TURN_SET, pendingCount: 0 }
+      source.set(state)
+      return
+    }
+    stopRetry()
+    const wasReady = state.ready && !state.fallback
+    const previousLatest = latestTurn
+    const roomState = readRoomHistory()
+    const roomMatch = roomState && (roomState.sessionId === activeMain || roomState.roomId === roomId)
+    expanded = roomMatch ? roomState.expanded === true : expanded
+    const nextHidden = nextPlan.hiddenCount > 0 ? nextPlan.hiddenTurns : EMPTY_TURN_SET
+    hiddenTurns = nextHidden
+    recentTurns = nextPlan.recentTurns
+    plan = nextPlan
+    const planTurns = new Set(nextPlan.turns)
+    for (const turn of activeTurns) {
+      if (!planTurns.has(turn) || (!expanded && nextHidden.has(turn))) activeTurns.delete(turn)
+    }
+    for (const turn of pendingTurns) {
+      if (!planTurns.has(turn) || (!expanded && nextHidden.has(turn))) pendingTurns.delete(turn)
+    }
+    const maxTurn = nextPlan.turns.length > 0 ? nextPlan.turns[nextPlan.turns.length - 1] : null
+    latestTurn = maxTurn
+    if (wasReady && maxTurn !== null && (previousLatest === null || maxTurn > previousLatest)) {
+      for (const turn of nextPlan.turns) {
+        if (!knownTurns.has(turn) && turn > (previousLatest === null ? -Infinity : previousLatest)) {
+          activeTurns.add(turn)
+          pendingTurns.delete(turn)
+        }
+      }
+    }
+    for (const [turn, nodes] of nextPlan.nodesByTurn) {
+      if (!expanded && nextHidden.has(turn)) {
+        activeTurns.delete(turn)
+        pendingTurns.delete(turn)
+        continue
+      }
+      if (nodes.some(node => nodeIsLive(node, node.kind === 'tool-call' ? 'tool' : 'assistant'))) {
+        activeTurns.add(turn)
+        pendingTurns.delete(turn)
+      }
+    }
+    const jumpTurn = jump?.turn
+    if (Number.isInteger(jumpTurn) && planTurns.has(jumpTurn) && (expanded || !nextHidden.has(jumpTurn))) {
+      activeTurns.add(jumpTurn)
+      pendingTurns.delete(jumpTurn)
+    }
+    for (const turn of nextPlan.turns) {
+      if (activeTurns.has(turn)) continue
+      if (!expanded && nextHidden.has(turn)) continue
+      pendingTurns.add(turn)
+    }
+    for (const turn of pendingTurns) {
+      if (activeTurns.has(turn)) pendingTurns.delete(turn)
+    }
+    knownTurns = planTurns
+    fallback = false
+    mountHoldUntil = 0
+    state = {
+      active: true,
+      sessionId: activeMain,
+      roomId,
+      ready: true,
+      fallback: false,
+      expanded,
+      hiddenTurns: nextHidden,
+      activeTurns: activeTurns.size > 0 ? new Set(activeTurns) : EMPTY_TURN_SET,
+      pendingCount: pendingTurns.size,
+    }
+    source.set(state)
+    syncScheduler()
+  }
+
+  function sync() {
+    if (!started) return
+    if (syncing) {
+      rerun = true
+      return
+    }
+    syncing = true
+    try {
+      do {
+        rerun = false
+        syncOnce()
+      } while (rerun)
+    } finally {
+      syncing = false
+    }
+  }
+
+  const resetJump = (sessionId, nextJump) => {
+    if (!nextJump) {
+      jump = null
+      jumpPending = false
+      return
+    }
+    const turn = Number.isInteger(nextJump.turn) ? nextJump.turn : undefined
+    const messageId = typeof nextJump.messageId === 'string' && nextJump.messageId !== '' ? nextJump.messageId : undefined
+    jump = { sessionId, ...(turn !== undefined ? { turn } : {}), ...(messageId !== undefined ? { messageId } : {}) }
+    jumpPending = messageId !== undefined && turn === undefined
+  }
+
+  const begin = (sessionId, nextJump) => {
+    if (typeof sessionId !== 'string' || sessionId === '') return
+    if (state.active && state.sessionId === sessionId) {
+      stopRetry()
+      cancelBatch()
+      cancelRestore()
+      resetJump(sessionId, nextJump)
+      if (started) sync()
+      else syncScheduler()
+      return
+    }
+    cancelBatch()
+    cancelRestore()
+    detachScroll()
+    stopRetry()
+    unbindTarget()
+    resetProgress()
+    resetJump(sessionId, nextJump)
+    opening = sessionId
+    openingFrom = readMain()
+    boundMain = undefined
+    const room = readRoster()?.roomsById?.[sessionId]
+    const roomId = room?.id ?? sessionId
+    readyDeadline = now() + targetTimeoutMs
+    state = {
+      active: true,
+      sessionId,
+      roomId,
+      ready: false,
+      fallback: false,
+      expanded: false,
+      hiddenTurns: EMPTY_TURN_SET,
+      activeTurns: EMPTY_TURN_SET,
+      pendingCount: 0,
+    }
+    source.set(state)
+  }
+
+  const finishJump = () => {
+    if (!jumpPending && jump === null) return
+    jumpPending = false
+    jump = null
+    syncScheduler()
+  }
+
+  const clear = () => {
+    resetAll()
+  }
+
+  const isPending = (sessionId) => {
+    if (!state.active) return false
+    if (sessionId !== undefined && sessionId !== null && state.sessionId !== sessionId && state.roomId !== sessionId) return false
+    if (fallback) return false
+    if (!state.ready) return true
+    if (jumpPending) return true
+    if (pendingTurns.size > 0 && recentTurns.some(turn => pendingTurns.has(turn) && !activeTurns.has(turn))) return true
+    return mountHoldUntil > now()
+  }
+
+  const start = () => {
+    if (started) return () => {}
+    started = true
+    const watch = (store, context) => {
+      if (typeof store?.subscribe !== 'function') return
+      try {
+        subscriptions.push(store.subscribe(() => {
+          if (context) unbindTarget()
+          sync()
+        }))
+      } catch { /* source unavailable */ }
+    }
+    watch(roster, true)
+    watch(sessions, true)
+    watch(surface, true)
+    if (roomHistory && typeof roomHistory.subscribe === 'function') {
+      try {
+        subscriptions.push(roomHistory.subscribe(() => sync()))
+      } catch { /* source unavailable */ }
+    }
+    cleanup = () => {
+      if (!started) return
+      started = false
+      for (const off of subscriptions.splice(0)) {
+        try { off() } catch { /* already disposed */ }
+      }
+      resetAll()
+      unbindTarget()
+    }
+    sync()
+    return cleanup
+  }
+  const stop = () => {
+    const fn = cleanup
+    cleanup = null
+    if (fn) fn()
+  }
+
+  return {
+    source,
+    start,
+    stop,
+    begin,
+    finishJump,
+    clear,
+    isPending,
+  }
+}
+
+function progressiveVisualDecision(state, sessionId, node, kind, turn) {
+  const decision = progressiveDecision(state, sessionId, node, kind, turn)
+  if (decision !== 'show') return decision
+  const activeMatch = state?.active === true && (state.sessionId === sessionId || state.roomId === sessionId)
+  return activeMatch ? 'reveal' : 'show'
+}
+
+export function gateProgressive(Component, kind = 'node') {
+  function ProgressiveGate(props) {
+    const readRoom = typeof props?.useRoomHistory === 'function' ? props.useRoomHistory : selectRoomShow
+    const readProgressive = typeof props?.useProgressive === 'function' ? props.useProgressive : selectProgressiveShow
+    const node = props?.node
+    const sessionId = props?.sessionId
+    const turn = kind === 'tail' ? turnTailTurn(props?.turn) : chatNodeTurn(node)
+    const roomDecision = readRoom(state => roomHistoryDecision(state, sessionId, turn))
+    const decision = readProgressive(state => progressiveVisualDecision(state, sessionId, node, kind, turn))
+    if (roomDecision === 'hide' || decision === 'hide') return null
+    if (decision === 'skeleton' || (roomDecision === 'pending' && decision === 'show')) {
+      return h(ProgressiveSkeleton, {
+        plan: progressiveSkeleton(node, kind),
+        kind,
+      })
+    }
+    if (decision === 'reveal') {
+      return h('div', {
+        className: 'bt-prog-reveal',
+        'data-bt-progressive-reveal': kind,
+      }, h(Component, props))
+    }
+    return h(Component, props)
+  }
+  ProgressiveGate.displayName = `Progressive(${Component.displayName || Component.name || 'Cell'})`
+  return ProgressiveGate
+}

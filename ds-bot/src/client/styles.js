@@ -1895,6 +1895,15 @@ body[data-bt-layout=flat] .bt-think{max-width:calc(var(--bt-flat-w) * 100%)}
 [data-bt-enter="after-collapse"]{transform-origin:0 100%;animation:bt-row-after .24s cubic-bezier(.23,1,.32,1) .38s backwards}
 @keyframes bt-row-in{from{transform:translateY(12px)}to{transform:none}}
 @keyframes bt-row-after{0%{opacity:0;transform:translateY(12px) scale(.94)}55%{opacity:1}100%{opacity:1;transform:none}}
+.bt-prog-skel{display:flex;flex-direction:column;gap:7px;justify-content:center;box-sizing:border-box;padding:4px 0;width:100%;max-width:100%;contain:layout style paint}
+.bt-prog-skel-right{align-items:flex-end}
+.bt-prog-skel-left{align-items:flex-start}
+.bt-prog-skel-bar{display:block;height:11px;max-width:100%;border-radius:6px;background:linear-gradient(90deg,var(--bt-hover) 0%,var(--bt-hover) 35%,color-mix(in srgb,var(--bt-ink) 10%,var(--bt-hover)) 50%,var(--bt-hover) 65%,var(--bt-hover) 100%);background-size:200% 100%;animation:bt-prog-sweep 1.4s ease-in-out infinite;opacity:.9}
+@keyframes bt-prog-sweep{from{background-position:200% 0}to{background-position:-200% 0}}
+.bt-prog-reveal{display:block;min-width:0;animation:bt-prog-in .18s ease-out both}
+@keyframes bt-prog-in{from{opacity:0;transform:translateY(4px)}to{opacity:1;transform:none}}
+body:is([data-bt-effects=reduced],[data-bt-effects=off]) .bt-prog-skel-bar{animation:none;background:var(--bt-hover)}
+body:is([data-bt-effects=reduced],[data-bt-effects=off]) .bt-prog-reveal{animation:none}
 @media (prefers-reduced-motion:reduce){
 .bt-typing,.bt-typing[data-exiting]{animation-name:bt-fade-in;animation-duration:.12s;transform:none}
 .bt-typing[data-exiting]{animation-name:bt-fade-out}
@@ -1907,6 +1916,8 @@ body[data-bt-layout=flat] .bt-think{max-width:calc(var(--bt-flat-w) * 100%)}
 .bt-typing .bt-mark-live{will-change:auto}
 [data-bt-enter="new"]{animation:none}
 [data-bt-enter="after-collapse"]{animation:bt-fade-in .12s ease-out}
+.bt-prog-skel-bar{animation:none;background:var(--bt-hover)}
+.bt-prog-reveal{animation:bt-fade-in .12s ease-out}
 }
 @keyframes bt-fade-in{from{opacity:0}to{opacity:1}}
 @keyframes bt-fade-out{from{opacity:1}to{opacity:0}}

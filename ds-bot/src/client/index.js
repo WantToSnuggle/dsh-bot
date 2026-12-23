@@ -23,6 +23,7 @@ import { readSkinSurfaceVars, writeSkinSurfaceVars } from './skin.js'
 import { MENTION_ORIGIN, currentPart, mainViewSessionOf } from './text.js'
 import { createEarlierContinuation, jumpToMessageThroughHistory, messageJumpTarget, sessionHistoryPaging } from './message-jump.js'
 import { createRoomHistoryController, gateRoomHistory } from './room-history.js'
+import { createProgressiveController, gateProgressive } from './progressive-render.js'
 import { SHELL_CSS, CONVERSATION_CSS, botOwnCss, installStyles, installLastStyles, installCompiledStyles, RETURN_TOKENS } from './styles.js'
 import { UI_CSS } from './ui/index.js'
 import { DSH_CONVERSATION_CSS, DSH_SHELL_CSS, dshThemeCss } from './styles-dsh.js'
@@ -123,15 +124,15 @@ export const inject = ['sessions', 'uiWorkspace', 'uiConversation', 'uiSession',
 
 const WINDOWS = globalThis.navigator?.userAgentData?.platform === 'Windows' || String(globalThis.navigator?.platform ?? '').startsWith('Win')
 const SuppressTakeover = () => h('span', { 'data-bt-suppress-takeover': '', hidden: true })
-const RoomAssistantCell = gateRoomHistory(AssistantCell)
-const RoomTriggerCell = gateRoomHistory(TriggerCell)
-const RoomToolCell = gateRoomHistory(ToolCell)
+const RoomAssistantCell = gateProgressive(AssistantCell, 'assistant')
+const RoomTriggerCell = gateProgressive(TriggerCell, 'trigger')
+const RoomToolCell = gateProgressive(ToolCell, 'tool')
 const RoomTurnProcessCell = gateRoomHistory(TurnProcessCell)
-const RoomFailureCell = gateRoomHistory(FailureCell)
-const RoomAnsweredReply = gateRoomHistory(AnsweredReply)
+const RoomFailureCell = gateProgressive(FailureCell, 'failure')
+const RoomAnsweredReply = gateProgressive(AnsweredReply, 'question')
 const RoomCellEmpty = gateRoomHistory(CellEmpty)
 const RoomProfileUpdateCell = gateRoomHistory(ProfileUpdateCell)
-const RoomUserMessageCell = gateRoomHistory(UserMessageCell)
+const RoomUserMessageCell = gateProgressive(UserMessageCell, 'user')
 const RoomTurnTailCell = gateRoomHistory(TurnTailCell, 'tail')
 const RoomBtwTurnTail = gateRoomHistory(BtwTurnTail, 'tail')
 const RoomLearningTurnTail = gateRoomHistory(LearningTurnTail, 'tail')
@@ -708,11 +709,21 @@ export function apply(ctx) {
       return undefined
     }
   }
+  let progressiveController = null
   const roomHistoryController = createRoomHistoryController({
     mainView,
     sessions: ctx.sessions.list,
     roster,
     surface,
+    targetFor: chatTargetFor,
+    mountPending: info => progressiveController?.isPending(info?.sessionId) === true,
+  })
+  progressiveController = createProgressiveController({
+    mainView,
+    sessions: ctx.sessions.list,
+    roster,
+    surface,
+    roomHistory: roomHistoryController.source,
     targetFor: chatTargetFor,
   })
 
@@ -761,6 +772,7 @@ export function apply(ctx) {
           : state))
         setPlain(false)
         const jump = messageJumpTarget(target, message)
+        progressiveController.begin(target, jump)
         if (jump) roomHistoryController.expandFor(target, jump)
         else roomHistoryController.clearPending()
         show(target)
@@ -771,6 +783,7 @@ export function apply(ctx) {
           ? jumpToMessageThroughHistory(document, jump, mainView, () => seq === nav.actions.navSeq(), historyPaging(target), {
             continuation: jump.group === true ? earlierContinuation(target, jump.messageId) : undefined,
             onFinished: (outcome) => {
+              progressiveController.finishJump()
               clearEarlierJump()
               // #3091: a jump that cannot land must be told, not dropped in silence.
               if (outcome === 'exhausted') actions.notice(t('Message not found in history'))
@@ -787,6 +800,7 @@ export function apply(ctx) {
         cancelMessageJump?.()
         cancelMessageJump = null
         clearEarlierJump()
+        progressiveController.clear()
         roomHistoryController.clearPending()
         const fromInbox = ui.getSnapshot().inbox === true
         ui.set(state => ({ ...state, newChat: null, exchange: null, menu: null, palette: null, groupSearch: null, groupActivity: null, inbox: false, inboxTarget: fromInbox ? sessionId : null, details: null, view: 'details', renaming: false, tab: null, task: null, taskDeck: null }))
@@ -802,6 +816,7 @@ export function apply(ctx) {
           return
         }
         if (mode === 'agent') {
+          progressiveController.clear()
           roomHistoryController.clearPending()
           ui.set(state => ({ ...state, details: null, view: 'details', task: null, taskDeck: null, settings: null, palette: null, groupSearch: null, groupActivity: null, newChat: null, inbox: false, menu: null, voice: null, exchange: null, memory: null, toast: null, goalOpen: null, goalCompose: null, approvalOpen: null }))
         }
@@ -1013,7 +1028,7 @@ export function apply(ctx) {
     onStop: (botId, all) => actions.computerStop(botId, all),
     onAllowForeground: botId => actions.computerAllowForeground(botId),
   }), 'ds-bot: computer bridge')
-  const face = () => ({ actions, hooks: { roster, ui, activity, work, memoryNews, registry, turnClock, live, computer, cards, heldCards, rescuedDrafts: questionDrafts.rescued, browserPages, browserTabs, browserHolds, botCompletions, surface, update, frame, sidebarPref, settingsShellHeld, pendingInteractions: sessionStatus.pendingInteractions, mergedSessionStatus: sessionStatus.source, roomHistory: roomHistoryController.source } })
+  const face = () => ({ actions, hooks: { roster, ui, activity, work, memoryNews, registry, turnClock, live, computer, cards, heldCards, rescuedDrafts: questionDrafts.rescued, browserPages, browserTabs, browserHolds, botCompletions, surface, update, frame, sidebarPref, settingsShellHeld, pendingInteractions: sessionStatus.pendingInteractions, mergedSessionStatus: sessionStatus.source, roomHistory: roomHistoryController.source, progressive: progressiveController.source } })
   // Since DSH 0.2.1-alpha.3 user text is drawn by rules and a content factory, not the
   // primitives' text projection; the user's bubble draws with either (user-message.js).
   const hostDrawsUserText = typeof ctx.uiConversation.userText?.register === 'function'
@@ -1641,6 +1656,7 @@ export function apply(ctx) {
   }, 'ds-bot: mouse navigation history')
 
   ctx.effect(() => roomHistoryController.start(), 'ds-bot: room history')
+  ctx.effect(() => progressiveController.start(), 'ds-bot: progressive render')
 
   ctx.effect(() => {
     const offPluginSurface = watchPluginSurface(surface, call, error => actions.reportError(error, 'surface'))
