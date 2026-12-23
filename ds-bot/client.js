@@ -45149,7 +45149,8 @@ function createProgressiveController({
   setTimeout: setTimer = globalThis.setTimeout,
   clearTimeout: clearTimer = globalThis.clearTimeout,
   requestAnimationFrame: raf = globalThis.requestAnimationFrame,
-  cancelAnimationFrame: cancelRaf = globalThis.cancelAnimationFrame
+  cancelAnimationFrame: cancelRaf = globalThis.cancelAnimationFrame,
+  ResizeObserver: ResizeObserverCtor = globalThis.ResizeObserver
 } = {}) {
   const source = createSource(EMPTY_PROGRESSIVE);
   let state = EMPTY_PROGRESSIVE;
@@ -45182,6 +45183,13 @@ function createProgressiveController({
   let restoreTimer = null;
   let pendingSnap = null;
   let scrollAttached = false;
+  let stickyBottom = false;
+  let scrollSampled = false;
+  let lastScrollTop = null;
+  let resizeObserver = null;
+  let observedContent = null;
+  let pointerDrag = false;
+  let touchScrolling = false;
   let cleanup = null;
   const subscriptions = [];
   const readRoster3 = () => {
@@ -45268,12 +45276,37 @@ function createProgressiveController({
   };
   const detachScroll = () => {
     if (scrollAttached && doc && typeof doc.removeEventListener === "function") {
-      try {
-        doc.removeEventListener("scroll", onScroll, true);
-      } catch {
+      for (const [type, listener] of [
+        ["scroll", onScroll],
+        ["wheel", onWheel],
+        ["keydown", onKeyDown],
+        ["pointerdown", onPointerDown],
+        ["pointerup", onPointerRelease],
+        ["pointercancel", onPointerRelease],
+        ["touchmove", onTouchMove],
+        ["touchend", onTouchRelease],
+        ["touchcancel", onTouchRelease]
+      ]) {
+        try {
+          doc.removeEventListener(type, listener, true);
+        } catch {
+        }
       }
     }
     scrollAttached = false;
+    if (resizeObserver) {
+      try {
+        resizeObserver.disconnect?.();
+      } catch {
+      }
+      resizeObserver = null;
+    }
+    observedContent = null;
+    stickyBottom = false;
+    scrollSampled = false;
+    lastScrollTop = null;
+    pointerDrag = false;
+    touchScrolling = false;
   };
   const resetProgress = () => {
     cancelBatch();
@@ -45389,13 +45422,46 @@ function createProgressiveController({
     const all = [...pendingTurns].filter(pending).sort((a, b2) => b2 - a);
     return all.length > 0 ? all[0] : null;
   };
+  const scrollMetrics = (scroller) => {
+    const top = Number(scroller.scrollTop) || 0;
+    const height = Number(scroller.scrollHeight) || 0;
+    const client = Number(scroller.clientHeight) || 0;
+    return { top, height, client, gap: height - top - client };
+  };
+  const jumpActive = () => jump !== null || jumpPending;
+  const rememberScroll = (scroller) => {
+    const metrics = scrollMetrics(scroller);
+    lastScrollTop = metrics.top;
+  };
+  const pinBottom = (scroller) => {
+    if (!scroller) return;
+    const metrics = scrollMetrics(scroller);
+    if (metrics.gap > 2) scroller.scrollTop = metrics.height;
+    rememberScroll(scroller);
+  };
+  const nearBottomTolerance = (clientHeight) => Math.max(8, Math.min(96, Math.round((Number(clientHeight) || 0) * 0.15)));
+  const contentElement = () => {
+    if (doc && typeof doc.querySelector === "function") {
+      const flow = doc.querySelector("[data-bt-flow],[data-chat-flow]");
+      if (flow) return flow;
+    }
+    const scroller = scrollerElement();
+    return scroller?.firstElementChild ?? scroller ?? null;
+  };
   const captureScroll = () => {
     const scroller = scrollerElement();
     if (!scroller) return null;
-    const top = Number(scroller.scrollTop) || 0;
-    const scrollHeight = Number(scroller.scrollHeight) || 0;
-    const clientHeight = Number(scroller.clientHeight) || 0;
-    const atBottom = scrollHeight - top - clientHeight <= 4;
+    const metrics = scrollMetrics(scroller);
+    if (jumpActive()) {
+      stickyBottom = false;
+    } else if (!scrollSampled) {
+      stickyBottom = metrics.gap <= nearBottomTolerance(metrics.client);
+    } else if (!stickyBottom) {
+      stickyBottom = metrics.gap <= 4;
+    }
+    scrollSampled = true;
+    lastScrollTop = metrics.top;
+    const atBottom = !jumpActive() && stickyBottom;
     let anchor = null;
     if (!atBottom && typeof scroller.getBoundingClientRect === "function") {
       try {
@@ -45413,27 +45479,28 @@ function createProgressiveController({
         anchor = null;
       }
     }
-    return { scroller, top, scrollHeight, atBottom, anchor, cancelled: false };
+    return { scroller, top: metrics.top, scrollHeight: metrics.height, atBottom, anchor, cancelled: false };
   };
   const restoreScroll = (snap) => {
     if (!snap || snap.cancelled) return;
     const scroller = snap.scroller;
     if (!scroller) return;
-    if (snap.atBottom) {
-      const distance2 = (Number(scroller.scrollHeight) || 0) - (Number(scroller.scrollTop) || 0) - (Number(scroller.clientHeight) || 0);
-      if (distance2 > 2) scroller.scrollTop = scroller.scrollHeight;
+    if (snap.atBottom || stickyBottom && !jumpActive()) {
+      pinBottom(scroller);
       return;
     }
     if (snap.anchor?.element && snap.anchor.element.isConnected !== false && typeof snap.anchor.element.getBoundingClientRect === "function") {
       const rect = snap.anchor.element.getBoundingClientRect();
       const delta = rect.top - snap.anchor.top;
       if (Math.abs(delta) > 1) scroller.scrollTop = (Number(scroller.scrollTop) || 0) + delta;
+      rememberScroll(scroller);
       return;
     }
     const currentHeight = Number(scroller.scrollHeight) || 0;
     if (Math.abs((Number(scroller.scrollTop) || 0) - snap.top) <= 2 && currentHeight !== snap.scrollHeight) {
       scroller.scrollTop = snap.top + (currentHeight - snap.scrollHeight);
     }
+    rememberScroll(scroller);
   };
   const queueRestore = (snap) => {
     cancelRestore();
@@ -45445,9 +45512,50 @@ function createProgressiveController({
         pendingSnap = null;
         restoreScroll(snap);
       }
+      syncScheduler();
     }, 0);
   };
+  const releaseSticky = () => {
+    stickyBottom = false;
+    scrollSampled = true;
+    if (pendingSnap) {
+      pendingSnap.cancelled = true;
+      cancelRestore();
+    }
+  };
+  const targetInScroller = (event, scroller) => {
+    const target2 = event?.target;
+    if (!target2 || target2 === scroller || typeof scroller.contains !== "function") return true;
+    try {
+      return scroller.contains(target2);
+    } catch {
+      return true;
+    }
+  };
+  const editableTarget = (target2) => {
+    if (!target2 || typeof target2.closest !== "function") return false;
+    try {
+      return target2.isContentEditable === true || target2.closest("input, textarea, select, [contenteditable], [data-composer-seat]") !== null;
+    } catch {
+      return false;
+    }
+  };
   const onScroll = () => {
+    const scroller = scrollerElement();
+    if (scroller) {
+      const metrics = scrollMetrics(scroller);
+      if (!scrollSampled && !jumpActive()) {
+        if (metrics.gap <= nearBottomTolerance(metrics.client)) {
+          captureScroll();
+          if (stickyBottom) pinBottom(scroller);
+        }
+      } else {
+        const movedUp = scrollSampled && lastScrollTop !== null && metrics.top < lastScrollTop - 2 && metrics.gap > 2;
+        if (movedUp && (pointerDrag || touchScrolling)) releaseSticky();
+        lastScrollTop = metrics.top;
+        if (stickyBottom && !jumpActive() && metrics.gap > 2) pinBottom(scroller);
+      }
+    }
     if (pendingSnap && pendingSnap.scroller) {
       const top = Number(pendingSnap.scroller.scrollTop) || 0;
       if (Math.abs(top - pendingSnap.top) > 2) {
@@ -45462,15 +45570,115 @@ function createProgressiveController({
     }
     syncScheduler();
   };
-  const syncScrollListener = (needed) => {
-    if (needed && !scrollAttached && doc && typeof doc.addEventListener === "function") {
-      try {
-        doc.addEventListener("scroll", onScroll, true);
-        scrollAttached = true;
-      } catch {
-        scrollAttached = false;
+  const onWheel = (event) => {
+    const deltaY = Number(event?.deltaY) || 0;
+    if (deltaY >= 0) return;
+    const scroller = scrollerElement();
+    if (!scroller) return;
+    if (!targetInScroller(event, scroller)) return;
+    releaseSticky();
+    syncScheduler();
+  };
+  const onKeyDown = (event) => {
+    const key = event?.key;
+    const scrollUp = key === "ArrowUp" || key === "PageUp" || key === "Home" || key === " " && event?.shiftKey === true;
+    if (!scrollUp || event?.ctrlKey || event?.metaKey || event?.altKey) return;
+    const scroller = scrollerElement();
+    if (!scroller || !targetInScroller(event, scroller)) return;
+    if (editableTarget(event?.target)) return;
+    releaseSticky();
+    syncScheduler();
+  };
+  const onPointerDown = (event) => {
+    const scroller = scrollerElement();
+    if (!scroller || event?.target !== scroller) return;
+    pointerDrag = true;
+  };
+  const onPointerRelease = () => {
+    pointerDrag = false;
+  };
+  const onTouchMove = (event) => {
+    const scroller = scrollerElement();
+    if (!scroller || !targetInScroller(event, scroller)) return;
+    touchScrolling = true;
+  };
+  const onTouchRelease = (event) => {
+    const touches = event?.touches;
+    if (!touches || touches.length === 0) touchScrolling = false;
+  };
+  const onResize2 = () => {
+    if (!stickyBottom || jumpActive()) return;
+    const scroller = scrollerElement();
+    if (scroller) pinBottom(scroller);
+  };
+  const attachResizeObserver = () => {
+    if (resizeObserver || typeof ResizeObserverCtor !== "function") return;
+    try {
+      const observer2 = new ResizeObserverCtor(onResize2);
+      const scroller = scrollerElement();
+      if (scroller) observer2.observe(scroller);
+      const flow = contentElement();
+      if (flow && flow !== scroller) {
+        observer2.observe(flow);
+        observedContent = flow;
       }
-    } else if (!needed && scrollAttached) {
+      resizeObserver = observer2;
+    } catch {
+      resizeObserver = null;
+      observedContent = null;
+    }
+  };
+  const refreshObservedContent = () => {
+    if (!resizeObserver) return;
+    const flow = contentElement();
+    if (!flow || flow === observedContent) return;
+    if (observedContent && typeof resizeObserver.unobserve === "function") {
+      try {
+        resizeObserver.unobserve(observedContent);
+      } catch {
+      }
+    }
+    try {
+      resizeObserver.observe(flow);
+      observedContent = flow;
+    } catch {
+    }
+  };
+  const syncScrollListener = (needed) => {
+    if (needed) {
+      if (!scrollAttached && doc && typeof doc.addEventListener === "function") {
+        try {
+          for (const [type, listener] of [
+            ["scroll", onScroll],
+            ["wheel", onWheel],
+            ["keydown", onKeyDown],
+            ["pointerdown", onPointerDown],
+            ["pointerup", onPointerRelease],
+            ["pointercancel", onPointerRelease],
+            ["touchmove", onTouchMove],
+            ["touchend", onTouchRelease],
+            ["touchcancel", onTouchRelease]
+          ]) doc.addEventListener(type, listener, true);
+          scrollAttached = true;
+        } catch {
+          scrollAttached = false;
+        }
+      }
+      if (scrollAttached) {
+        attachResizeObserver();
+        refreshObservedContent();
+        if (!scrollSampled && !jumpActive()) {
+          const scroller = scrollerElement();
+          if (scroller) {
+            const metrics = scrollMetrics(scroller);
+            if (metrics.gap <= nearBottomTolerance(metrics.client)) {
+              const initial = captureScroll();
+              if (initial?.atBottom) pinBottom(initial.scroller);
+            }
+          }
+        }
+      }
+    } else if (scrollAttached || resizeObserver) {
       detachScroll();
     }
   };
@@ -45550,10 +45758,12 @@ function createProgressiveController({
       return;
     }
     const hasPending = pendingTurns.size > 0;
+    const hasRestore = pendingSnap !== null || restoreTimer !== null;
     if (!hasPending) {
       cancelBatch();
-      syncScrollListener(false);
       slowFrame = false;
+      const keepSticky = scrollAttached && stickyBottom && !jumpActive();
+      syncScrollListener(hasRestore || keepSticky);
       return;
     }
     syncScrollListener(true);
@@ -45648,9 +45858,14 @@ function createProgressiveController({
     stopRetry();
     const wasReady = state.ready && !state.fallback;
     const previousLatest = latestTurn;
+    const previousExpanded = expanded;
     const roomState = readRoomHistory2();
     const roomMatch = roomState && (roomState.sessionId === activeMain || roomState.roomId === roomId);
     expanded = roomMatch ? roomState.expanded === true : expanded;
+    if (wasReady && previousExpanded && !expanded) {
+      cancelRestore();
+      detachScroll();
+    }
     const nextHidden = nextPlan.hiddenCount > 0 ? nextPlan.hiddenTurns : EMPTY_TURN_SET2;
     hiddenTurns = nextHidden;
     recentTurns = nextPlan.recentTurns;
@@ -45737,6 +45952,7 @@ function createProgressiveController({
     }
     const turn = Number.isInteger(nextJump.turn) ? nextJump.turn : void 0;
     const messageId = typeof nextJump.messageId === "string" && nextJump.messageId !== "" ? nextJump.messageId : void 0;
+    stickyBottom = false;
     jump = { sessionId, ...turn !== void 0 ? { turn } : {}, ...messageId !== void 0 ? { messageId } : {} };
     jumpPending = messageId !== void 0 && turn === void 0;
     jumpHoldUntil = jumpPending && mountHoldMs > 0 ? now3() + mountHoldMs : 0;
@@ -86142,22 +86358,29 @@ function ActivityIndicator({ sessionId, away = false, useRoster, useSessionStatu
     return () => clearTimeout(timer3);
   }, [wantKey, shown]);
   const [phase, setPhase] = (0, import_react68.useState)(null);
+  const phaseRef = (0, import_react68.useRef)(null);
+  phaseRef.current = phase;
   const endedAt = (0, import_react68.useRef)(0);
   const shift = (0, import_react68.useRef)(null);
   const leaving = (0, import_react68.useRef)(false);
   leaving.current = phase !== null && !visible;
   (0, import_react68.useEffect)(() => {
     if (away) {
+      phaseRef.current = null;
       setPhase(null);
       return void 0;
     }
     if (visible) {
+      phaseRef.current = "in";
       setPhase("in");
       return void 0;
     }
-    setPhase((current2) => current2 === "in" ? "out" : current2);
+    if (phaseRef.current !== "in") return void 0;
+    phaseRef.current = "out";
+    setPhase("out");
     const timer3 = setTimeout(() => {
       shift.current = document.querySelector("[data-bt-scroll]")?.scrollTop ?? null;
+      phaseRef.current = null;
       setPhase((current2) => current2 === "out" ? null : current2);
     }, reducedMotion() ? 0 : 140);
     return () => clearTimeout(timer3);
@@ -86168,8 +86391,9 @@ function ActivityIndicator({ sessionId, away = false, useRoster, useSessionStatu
     setShown(null);
     const before = shift.current;
     shift.current = null;
+    if (before === null || reducedMotion()) return;
     const scroller = document.querySelector("[data-bt-scroll]");
-    if (before === null || !scroller || reducedMotion()) return;
+    if (!scroller) return;
     const delta = before - scroller.scrollTop;
     if (delta > 0) scroller.querySelector("[data-bt-flow]")?.animate([{ transform: `translateY(${-delta}px)` }, { transform: "none" }], { duration: 140, easing: "cubic-bezier(.23,1,.32,1)" });
   }, [phase]);

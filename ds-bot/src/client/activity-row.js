@@ -343,16 +343,31 @@ export function ActivityIndicator({ sessionId, away = false, useRoster, useSessi
     return () => clearTimeout(timer)
   }, [wantKey, shown])
   const [phase, setPhase] = useState(null)
+  const phaseRef = useRef(null)
+  phaseRef.current = phase
   const endedAt = useRef(0)
   const shift = useRef(null)
   const leaving = useRef(false)
   leaving.current = phase !== null && !visible
   useEffect(() => {
-    if (away) { setPhase(null); return undefined }
-    if (visible) { setPhase('in'); return undefined }
-    setPhase(current => (current === 'in' ? 'out' : current))
+    if (away) {
+      phaseRef.current = null
+      setPhase(null)
+      return undefined
+    }
+    if (visible) {
+      phaseRef.current = 'in'
+      setPhase('in')
+      return undefined
+    }
+    // Idle retained headers mount here with no row to remove; scheduling the exit
+    // timer anyway forces a scroller layout read on every switch.
+    if (phaseRef.current !== 'in') return undefined
+    phaseRef.current = 'out'
+    setPhase('out')
     const timer = setTimeout(() => {
       shift.current = document.querySelector('[data-bt-scroll]')?.scrollTop ?? null
+      phaseRef.current = null
       setPhase(current => (current === 'out' ? null : current))
     }, reducedMotion() ? 0 : 140)
     return () => clearTimeout(timer)
@@ -365,8 +380,9 @@ export function ActivityIndicator({ sessionId, away = false, useRoster, useSessi
     setShown(null)
     const before = shift.current
     shift.current = null
+    if (before === null || reducedMotion()) return
     const scroller = document.querySelector('[data-bt-scroll]')
-    if (before === null || !scroller || reducedMotion()) return
+    if (!scroller) return
     const delta = before - scroller.scrollTop
     if (delta > 0) scroller.querySelector('[data-bt-flow]')?.animate([{ transform: `translateY(${-delta}px)` }, { transform: 'none' }], { duration: 140, easing: 'cubic-bezier(.23,1,.32,1)' })
   }, [phase])

@@ -351,6 +351,75 @@ test('ActivityIndicator omits retired background button and backgroundActivity r
   }
 })
 
+test('idle ActivityIndicator schedules no exit timer or scroller query when no row is leaving', async () => {
+  const { outputFiles: compFiles } = await build({
+    stdin: { contents: "export { ActivityIndicator } from './src/client/activity-row.js'", resolveDir: PLUGIN },
+    bundle: true, format: 'cjs', platform: 'browser', write: false, logLevel: 'silent',
+    external: ['react', 'react-dom', '@deepseek-ai/dsh-client-ui-primitives'],
+  })
+  const { React: baseReact, render: baseRender, unmount } = makeStatefulReact()
+  const deferredEffects = []
+  const React = {
+    ...baseReact,
+    useEffect: (fn, deps) => baseReact.useEffect(() => {
+      let cleanup
+      deferredEffects.push(() => { cleanup = fn() })
+      return () => { if (typeof cleanup === 'function') cleanup() }
+    }, deps),
+  }
+  const timers = new Map()
+  let seq = 1
+  const fakeSetTimeout = (fn, delay) => {
+    const id = seq++
+    timers.set(id, { fn, delay })
+    return id
+  }
+  const fakeClearTimeout = (id) => { timers.delete(id) }
+  const render = (el) => {
+    const tree = baseRender(el)
+    while (deferredEffects.length > 0) deferredEffects.shift()()
+    return tree
+  }
+  const compDom = new JSDOM('<!doctype html><body><div data-bt-flow id="flow"></div></body>')
+  let scrollQueries = 0
+  const rawQuery = compDom.window.document.querySelector.bind(compDom.window.document)
+  compDom.window.document.querySelector = (selector) => {
+    if (String(selector).includes('data-bt-scroll')) scrollQueries += 1
+    return rawQuery(selector)
+  }
+  const compMod = { exports: {} }
+  runInNewContext(compFiles[0].text, {
+    module: compMod, exports: compMod.exports,
+    document: compDom.window.document,
+    window: { matchMedia: () => ({ matches: false }), addEventListener() {}, removeEventListener() {} },
+    Element: compDom.window.Element,
+    MutationObserver: compDom.window.MutationObserver,
+    requestAnimationFrame: fn => setTimeout(fn, 0),
+    cancelAnimationFrame: id => clearTimeout(id),
+    setTimeout: fakeSetTimeout, clearTimeout: fakeClearTimeout,
+    require: name => (name === 'react' ? React : name === 'react-dom' ? { createPortal: node => node } : {}),
+  })
+  const { ActivityIndicator } = compMod.exports
+  const props = {
+    sessionId: 's1',
+    useRoster: sel => sel({ byId: { s1: { id: 'b1', name: 'Alpha' } }, roomsById: {} }),
+    useSessionStatus: sel => sel(new Map()),
+    useSession: sel => sel({ pendingSubmissions: [] }),
+    useLive: sel => sel({}),
+    useWork: sel => sel({ canBackground: {}, turns: {} }),
+    actions: { clearLive() {}, reportError() {} },
+  }
+  try {
+    render(React.createElement(ActivityIndicator, props))
+    render(React.createElement(ActivityIndicator, props))
+    assert.equal(timers.size, 0, 'idle row must not schedule an exit timer')
+    for (const timer of timers.values()) timer.fn()
+    assert.equal(scrollQueries, 0, 'idle row must not query the scroller')
+  } finally {
+    unmount()
+  }
+})
+
 // Hovering the activity row's live 3D canvas mark must not apply a CSS filter
 // (which forces an offscreen Gaussian-blur RenderPass every frame), and animated
 // shimmer/live-canvas surfaces stay isolated on their own layers so ticks do not

@@ -99,6 +99,65 @@ const clockOf = () => {
   return state
 }
 
+const fakeResizeObserver = () => {
+  const observers = []
+  class FakeResizeObserver {
+    constructor(callback) {
+      this.callback = callback
+      this.targets = new Set()
+      this.disconnected = false
+      observers.push(this)
+    }
+    observe(target) {
+      if (!this.disconnected) this.targets.add(target)
+    }
+    unobserve(target) {
+      this.targets.delete(target)
+    }
+    disconnect() {
+      this.disconnected = true
+      this.targets.clear()
+    }
+    trigger() {
+      if (!this.disconnected && this.targets.size > 0) {
+        this.callback([...this.targets].map(target => ({ target })), this)
+      }
+    }
+  }
+  const active = () => observers.filter(observer => !observer.disconnected)
+  return {
+    ResizeObserver: FakeResizeObserver,
+    active,
+    targetCount: () => active().reduce((sum, observer) => sum + observer.targets.size, 0),
+    trigger: () => {
+      for (const observer of [...observers]) {
+        if (!observer.disconnected) observer.trigger()
+      }
+    },
+  }
+}
+
+const clampScroller = (env, { top, contentHeight, clientHeight = 500 }) => {
+  let scrollTop = top
+  let height = contentHeight
+  Object.defineProperty(env.scroller, 'scrollHeight', { get: () => height, configurable: true })
+  Object.defineProperty(env.scroller, 'clientHeight', { get: () => clientHeight, configurable: true })
+  Object.defineProperty(env.scroller, 'scrollTop', {
+    get: () => scrollTop,
+    set: (value) => {
+      scrollTop = Math.max(0, Math.min(Number(value) || 0, Math.max(0, height - clientHeight)))
+    },
+    configurable: true,
+  })
+  return {
+    setHeight: (value) => { height = value },
+    setTop: (value) => { scrollTop = value },
+    getHeight: () => height,
+    getTop: () => scrollTop,
+    gap: () => height - scrollTop - clientHeight,
+  }
+}
+
 const rooms = {
   roomsById: {
     'room-1': { id: 'room-1', sessionId: 'room-1' },
@@ -117,6 +176,8 @@ const setupController = (t, {
   viewportMargin = 40,
   mountHoldMs = 120,
   targetTimeoutMs = 500,
+  resizeObserver = null,
+  initialTop = 500,
 } = {}) => {
   const dom = new JSDOM('<!doctype html><html><body><div id="scroll" data-bt-scroll><div id="flow" data-bt-flow></div></div></body></html>', { url: 'http://localhost/' })
   const document = dom.window.document
@@ -128,7 +189,7 @@ const setupController = (t, {
   for (const row of flow.querySelectorAll('.flowItem')) {
     row.getBoundingClientRect = () => rectOf(600 + Number(row.getAttribute('data-chat-turn')) * 10)
   }
-  let scrollTop = 500
+  let scrollTop = initialTop
   let extraHeight = 0
   const baseHeight = 1000
   Object.defineProperty(scroller, 'scrollTop', {
@@ -144,17 +205,19 @@ const setupController = (t, {
     get: () => 500,
     configurable: true,
   })
-  let scrollListeners = 0
+  const listenerCounts = new Map()
   const rawAdd = document.addEventListener.bind(document)
   const rawRemove = document.removeEventListener.bind(document)
   document.addEventListener = (type, listener, options) => {
-    if (type === 'scroll') scrollListeners += 1
+    listenerCounts.set(type, (listenerCounts.get(type) ?? 0) + 1)
     return rawAdd(type, listener, options)
   }
   document.removeEventListener = (type, listener, options) => {
-    if (type === 'scroll') scrollListeners -= 1
+    listenerCounts.set(type, (listenerCounts.get(type) ?? 0) - 1)
     return rawRemove(type, listener, options)
   }
+  const userListenerTypes = ['keydown', 'pointerdown', 'pointerup', 'pointercancel', 'touchmove', 'touchend', 'touchcancel']
+  const userListeners = () => userListenerTypes.reduce((sum, type) => sum + (listenerCounts.get(type) ?? 0), 0)
   const clock = clockOf()
   const roster = createSource(rooms)
   const sessions = createSource({})
@@ -190,6 +253,7 @@ const setupController = (t, {
     viewportMargin,
     mountHoldMs,
     targetTimeoutMs,
+    ...(resizeObserver ? { ResizeObserver: resizeObserver } : {}),
   })
   const moveRows = (map) => {
     for (const [turn, rect] of map) {
@@ -218,7 +282,10 @@ const setupController = (t, {
     moveRows,
     setScrollHeightExtra,
     getScrollTop,
-    scrollListeners: () => scrollListeners,
+    scrollListeners: () => listenerCounts.get('scroll') ?? 0,
+    wheelListeners: () => listenerCounts.get('wheel') ?? 0,
+    userListeners,
+    listenerCounts,
     setMain: (id) => { mainId = id },
     triggerRefresh: () => sessions.set({ tick: clock.now }),
   }
@@ -337,7 +404,7 @@ test('framework becomes ready before content; batches fill newest to oldest with
   assert.equal(progressiveDecision(read(), 'room-1', node(1), 'assistant'), 'hide')
   assert.equal(env.clock.frames.size, 0)
   assert.equal(env.clock.timers.size, 0)
-  assert.equal(env.scrollListeners(), 0)
+  assert.equal(env.scrollListeners(), 1, 'sticky bottom monitor stays attached until the reader leaves the bottom')
 })
 
 test('slow rAF switches remaining batches to timer pacing without changing order', (t) => {
@@ -359,7 +426,7 @@ test('slow rAF switches remaining batches to timer pacing without changing order
   assert.equal(read().pendingCount, 0)
   assert.equal(env.clock.frames.size, 0)
   assert.equal(env.clock.timers.size, 0)
-  assert.equal(env.scrollListeners(), 0)
+  assert.equal(env.scrollListeners(), 1)
 })
 
 test('bottom anchoring keeps the scroller pinned after a batch grows content', (t) => {
@@ -399,7 +466,7 @@ test('expanded old history prioritizes viewport then fills offscreen turns newes
   assert.equal(read().pendingCount, 0)
   assert.equal(env.clock.frames.size, 0)
   assert.equal(env.clock.timers.size, 0)
-  assert.equal(env.scrollListeners(), 0)
+  assert.equal(env.scrollListeners(), 1)
 })
 
 test('scrolling preempts a queued background batch with viewport-priority turns', (t) => {
@@ -426,7 +493,7 @@ test('scrolling preempts a queued background batch with viewport-priority turns'
   assert.deepEqual(rest, [6, 5, 4, 3, 1])
   assert.equal(env.clock.frames.size, 0)
   assert.equal(env.clock.timers.size, 0)
-  assert.equal(env.scrollListeners(), 0)
+  assert.equal(env.scrollListeners(), 1)
 })
 
 test('background old-history batches keep bottom scroll anchoring', (t) => {
@@ -450,7 +517,291 @@ test('background old-history batches keep bottom scroll anchoring', (t) => {
   assert.equal(contentHeight - top - 500, 0)
   assert.equal(env.clock.frames.size, 0)
   assert.equal(env.clock.timers.size, 0)
+  assert.equal(env.scrollListeners(), 1)
+})
+
+test('near-bottom initial position stays pinned across skeleton-to-content growth', (t) => {
+  const env = setupController(t, { turns: [1, 2, 3, 4, 5, 6, 7, 8], expanded: true })
+  const read = () => env.controller.source.getSnapshot()
+  const scroll = clampScroller(env, { top: 451, contentHeight: 1000 })
+  assert.equal(scroll.gap(), 49)
+  env.controller.source.subscribe(() => {
+    scroll.setHeight(1000 + read().activeTurns.size * 100)
+  })
+  for (let i = 0; i < 8; i += 1) {
+    env.clock.stepBatch()
+    assert.equal(scroll.gap(), 0, `batch ${i + 1} stays pinned to bottom`)
+  }
+  assert.equal(read().pendingCount, 0)
+  assert.equal(scroll.getTop(), 1300)
+  assert.equal(env.clock.frames.size, 0)
+  assert.equal(env.clock.timers.size, 0)
+  assert.equal(env.scrollListeners(), 1)
+  assert.equal(env.wheelListeners(), 1)
+})
+
+test('near-bottom attach pins an early gap before the first batch', (t) => {
+  const observer = fakeResizeObserver()
+  const env = setupController(t, { turns: [1, 2, 3, 4, 5, 6, 7, 8], expanded: true, resizeObserver: observer.ResizeObserver })
+  const read = () => env.controller.source.getSnapshot()
+  const scroll = clampScroller(env, { top: 451, contentHeight: 1000 })
+  assert.equal(read().activeTurns.size, 0)
+  assert.equal(read().pendingCount, 8)
+  assert.equal(scroll.gap(), 49)
+  observer.trigger()
+  assert.equal(scroll.gap(), 0)
+  assert.equal(scroll.getTop(), 500)
+})
+
+test('ResizeObserver pins the scroller when content grows asynchronously while at bottom', (t) => {
+  const observer = fakeResizeObserver()
+  const env = setupController(t, { turns: [1, 2, 3], expanded: true, resizeObserver: observer.ResizeObserver })
+  const read = () => env.controller.source.getSnapshot()
+  const scroll = clampScroller(env, { top: 500, contentHeight: 1000 })
+  assert.equal(observer.active().length, 1)
+  assert.equal(observer.active()[0].targets.has(env.flow), true)
+  env.clock.stepBatch()
+  assert.equal(scroll.gap(), 0)
+  scroll.setHeight(1600)
+  assert.equal(scroll.gap(), 600)
+  observer.trigger()
+  assert.equal(scroll.gap(), 0)
+  assert.equal(scroll.getTop(), 1100)
+  while (read().pendingCount > 0) env.clock.stepBatch()
+  assert.equal(scroll.gap(), 0)
+  assert.equal(observer.active().length, 1)
+  assert.equal(env.clock.frames.size, 0)
+  assert.equal(env.clock.timers.size, 0)
+  assert.equal(env.scrollListeners(), 1)
+  assert.equal(env.wheelListeners(), 1)
+})
+
+test('late layout growth after the final batch stays pinned until the user scrolls up', (t) => {
+  const observer = fakeResizeObserver()
+  const env = setupController(t, { turns: [1, 2, 3, 4, 5, 6, 7, 8], expanded: true, resizeObserver: observer.ResizeObserver })
+  const read = () => env.controller.source.getSnapshot()
+  const scroll = clampScroller(env, { top: 500, contentHeight: 1000 })
+  while (read().pendingCount > 0) env.clock.stepBatch()
+  assert.equal(read().pendingCount, 0)
+  assert.equal(scroll.gap(), 0)
+  assert.equal(observer.active().length, 1)
+  assert.equal(env.scrollListeners(), 1)
+  scroll.setHeight(1700)
+  assert.equal(scroll.gap(), 700)
+  observer.trigger()
+  assert.equal(scroll.gap(), 0, 'late lazy bubbles must not leave the reader above the bottom')
+  assert.equal(scroll.getTop(), 1200)
+  scroll.setTop(900)
+  env.scroller.dispatchEvent(new env.dom.window.Event('scroll'))
+  scroll.setHeight(1900)
+  observer.trigger()
+  assert.equal(scroll.gap(), 0, 'shell/browser scroll adjustment is still pinned while sticky')
+  const wheel = new env.dom.window.Event('wheel', { bubbles: true, cancelable: true })
+  Object.defineProperty(wheel, 'deltaY', { value: -120 })
+  env.scroller.dispatchEvent(wheel)
+  assert.equal(observer.active().length, 0)
   assert.equal(env.scrollListeners(), 0)
+  scroll.setTop(900)
+  env.scroller.dispatchEvent(new env.dom.window.Event('scroll'))
+  scroll.setHeight(2200)
+  observer.trigger()
+  assert.equal(scroll.getTop(), 900, 'after explicit scroll-up, later growth must not pull back')
+  assert.equal(scroll.gap(), 800)
+  assert.equal(env.clock.frames.size, 0)
+  assert.equal(env.clock.timers.size, 0)
+})
+
+test('pre-restore top position does not lock sticky bottom off before shell returns to bottom', (t) => {
+  const observer = fakeResizeObserver()
+  const env = setupController(t, { turns: [1, 2, 3, 4], expanded: true, resizeObserver: observer.ResizeObserver, initialTop: 0 })
+  const read = () => env.controller.source.getSnapshot()
+  const scroll = clampScroller(env, { top: 0, contentHeight: 1000 })
+  assert.equal(scroll.gap(), 500)
+  observer.trigger()
+  assert.equal(scroll.getTop(), 0, 'an initial top frame before shell restore must not be pinned')
+  scroll.setTop(451)
+  env.scroller.dispatchEvent(new env.dom.window.Event('scroll'))
+  assert.equal(scroll.gap(), 0, 'shell near-bottom restore captures and pins sticky bottom')
+  env.controller.source.subscribe(() => {
+    scroll.setHeight(1000 + read().activeTurns.size * 100)
+  })
+  while (read().pendingCount > 0) {
+    env.clock.stepBatch()
+    assert.equal(scroll.gap(), 0)
+  }
+  assert.equal(scroll.getTop(), 900)
+  assert.equal(observer.active().length, 1)
+})
+
+test('user scrolling up during background fill is not pulled back to bottom', (t) => {
+  const observer = fakeResizeObserver()
+  const env = setupController(t, { turns: [1, 2, 3, 4, 5, 6, 7, 8], expanded: true, resizeObserver: observer.ResizeObserver })
+  const read = () => env.controller.source.getSnapshot()
+  const scroll = clampScroller(env, { top: 500, contentHeight: 1000 })
+  env.controller.source.subscribe(() => {
+    scroll.setHeight(1000 + read().activeTurns.size * 100)
+  })
+  env.clock.stepBatch()
+  env.clock.stepBatch()
+  assert.equal(scroll.gap(), 0)
+  scroll.setTop(650)
+  const wheel = new env.dom.window.Event('wheel', { bubbles: true, cancelable: true })
+  Object.defineProperty(wheel, 'deltaY', { value: -120 })
+  env.scroller.dispatchEvent(wheel)
+  env.scroller.dispatchEvent(new env.dom.window.Event('scroll'))
+  assert.equal(scroll.getTop(), 650)
+  for (let i = 0; i < 6; i += 1) {
+    env.clock.stepBatch()
+    assert.ok(scroll.gap() > 100, `batch ${i + 3} must not pull the user back to bottom`)
+  }
+  assert.equal(read().pendingCount, 0)
+  assert.equal(scroll.getTop(), 650)
+  scroll.setHeight(scroll.getHeight() + 300)
+  observer.trigger()
+  assert.equal(scroll.getTop(), 650)
+})
+
+test('shell or browser scroll adjustment during growth does not release the bottom anchor', (t) => {
+  const observer = fakeResizeObserver()
+  const env = setupController(t, { turns: [1, 2, 3, 4, 5, 6, 7, 8], expanded: true, resizeObserver: observer.ResizeObserver })
+  const read = () => env.controller.source.getSnapshot()
+  const scroll = clampScroller(env, { top: 500, contentHeight: 1000 })
+  let extraHeight = 0
+  env.controller.source.subscribe(() => {
+    scroll.setHeight(1000 + read().activeTurns.size * 100 + extraHeight)
+  })
+  for (let i = 0; i < 3; i += 1) env.clock.stepBatch()
+  assert.equal(scroll.gap(), 0)
+  extraHeight = 400
+  scroll.setHeight(scroll.getHeight() + extraHeight)
+  scroll.setTop(scroll.getTop() - 150)
+  env.scroller.dispatchEvent(new env.dom.window.Event('scroll'))
+  assert.equal(scroll.gap(), 0, 'programmatic scrollTop decrease must not count as user scroll-up')
+  for (let i = 3; i < 8; i += 1) {
+    env.clock.stepBatch()
+    assert.equal(scroll.gap(), 0, `batch ${i + 1} stays pinned to bottom`)
+  }
+  assert.equal(read().pendingCount, 0)
+  assert.equal(scroll.getTop(), scroll.getHeight() - 500)
+})
+
+test('scrollbar drag and keyboard scroll-up release bottom anchoring without pull-back', (t) => {
+  const observer = fakeResizeObserver()
+  const env = setupController(t, { turns: [1, 2, 3, 4, 5, 6, 7, 8], expanded: true, resizeObserver: observer.ResizeObserver })
+  const read = () => env.controller.source.getSnapshot()
+  const scroll = clampScroller(env, { top: 500, contentHeight: 1000 })
+  env.controller.source.subscribe(() => {
+    scroll.setHeight(1000 + read().activeTurns.size * 100)
+  })
+  env.clock.stepBatch()
+  env.clock.stepBatch()
+  assert.equal(scroll.gap(), 0)
+  env.scroller.dispatchEvent(new env.dom.window.Event('pointerdown', { bubbles: true }))
+  scroll.setTop(620)
+  env.scroller.dispatchEvent(new env.dom.window.Event('scroll'))
+  assert.equal(scroll.getTop(), 620)
+  env.document.dispatchEvent(new env.dom.window.Event('pointerup', { bubbles: true }))
+  for (let i = 0; i < 3; i += 1) env.clock.stepBatch()
+  assert.ok(scroll.gap() > 100, 'scrollbar drag must not be pulled back to bottom')
+  assert.equal(scroll.getTop(), 620)
+  scroll.setHeight(scroll.getHeight() + 300)
+  observer.trigger()
+  assert.equal(scroll.getTop(), 620)
+
+  const keyObserver = fakeResizeObserver()
+  const keyEnv = setupController(t, { turns: [1, 2, 3, 4, 5, 6, 7, 8], expanded: true, resizeObserver: keyObserver.ResizeObserver })
+  const keyRead = () => keyEnv.controller.source.getSnapshot()
+  const keyScroll = clampScroller(keyEnv, { top: 500, contentHeight: 1000 })
+  keyEnv.controller.source.subscribe(() => {
+    keyScroll.setHeight(1000 + keyRead().activeTurns.size * 100)
+  })
+  keyEnv.clock.stepBatch()
+  keyEnv.clock.stepBatch()
+  assert.equal(keyScroll.gap(), 0)
+  keyEnv.scroller.dispatchEvent(new keyEnv.dom.window.KeyboardEvent('keydown', { key: 'ArrowUp', bubbles: true }))
+  keyScroll.setTop(650)
+  keyEnv.scroller.dispatchEvent(new keyEnv.dom.window.Event('scroll'))
+  assert.equal(keyScroll.getTop(), 650)
+  for (let i = 0; i < 3; i += 1) keyEnv.clock.stepBatch()
+  assert.ok(keyScroll.gap() > 100, 'keyboard scroll-up must not be pulled back to bottom')
+  keyScroll.setHeight(keyScroll.getHeight() + 300)
+  keyObserver.trigger()
+  assert.equal(keyScroll.getTop(), 650)
+})
+
+test('touch scroll-up during background fill is not pulled back to bottom', (t) => {
+  const observer = fakeResizeObserver()
+  const env = setupController(t, { turns: [1, 2, 3, 4, 5, 6, 7, 8], expanded: true, resizeObserver: observer.ResizeObserver })
+  const read = () => env.controller.source.getSnapshot()
+  const scroll = clampScroller(env, { top: 500, contentHeight: 1000 })
+  env.controller.source.subscribe(() => {
+    scroll.setHeight(1000 + read().activeTurns.size * 100)
+  })
+  env.clock.stepBatch()
+  env.clock.stepBatch()
+  assert.equal(scroll.gap(), 0)
+  const touchMove = new env.dom.window.Event('touchmove', { bubbles: true })
+  env.flow.dispatchEvent(touchMove)
+  scroll.setTop(640)
+  env.scroller.dispatchEvent(new env.dom.window.Event('scroll'))
+  const touchEnd = new env.dom.window.Event('touchend', { bubbles: true })
+  Object.defineProperty(touchEnd, 'touches', { value: [] })
+  env.document.dispatchEvent(touchEnd)
+  assert.equal(scroll.getTop(), 640)
+  for (let i = 0; i < 3; i += 1) env.clock.stepBatch()
+  assert.ok(scroll.gap() > 100)
+  assert.equal(scroll.getTop(), 640)
+})
+
+test('scroll monitor, wheel listener, and ResizeObserver are released on completion, collapse, switch, and stop', (t) => {
+  const completeObserver = fakeResizeObserver()
+  const completeEnv = setupController(t, { turns: [1, 2, 3, 4, 5, 6, 7, 8], expanded: true, resizeObserver: completeObserver.ResizeObserver })
+  assert.equal(completeObserver.active().length, 1)
+  assert.ok(completeEnv.wheelListeners() > 0)
+  assert.ok(completeEnv.userListeners() > 0)
+  for (let i = 0; i < 8; i += 1) completeEnv.clock.stepBatch()
+  assert.equal(completeEnv.controller.source.getSnapshot().pendingCount, 0)
+  assert.equal(completeObserver.active().length, 1, 'sticky monitor remains for late layout growth')
+  assert.ok(completeEnv.wheelListeners() > 0)
+  assert.ok(completeEnv.userListeners() > 0)
+  assert.equal(completeEnv.scrollListeners(), 1)
+  const releaseWheel = new completeEnv.dom.window.Event('wheel', { bubbles: true, cancelable: true })
+  Object.defineProperty(releaseWheel, 'deltaY', { value: -120 })
+  completeEnv.scroller.dispatchEvent(releaseWheel)
+  assert.equal(completeObserver.active().length, 0)
+  assert.equal(completeEnv.wheelListeners(), 0)
+  assert.equal(completeEnv.userListeners(), 0)
+  assert.equal(completeEnv.scrollListeners(), 0)
+
+  const collapseObserver = fakeResizeObserver()
+  const collapseEnv = setupController(t, { turns: [1, 2, 3, 4, 5, 6, 7, 8], expanded: true, resizeObserver: collapseObserver.ResizeObserver })
+  for (let i = 0; i < 5; i += 1) collapseEnv.clock.stepBatch()
+  assert.equal(collapseObserver.active().length, 1)
+  collapseEnv.roomHistory.set({ ...collapseEnv.roomHistory.getSnapshot(), expanded: false })
+  assert.equal(collapseEnv.controller.source.getSnapshot().pendingCount, 0)
+  assert.equal(collapseObserver.active().length, 0)
+  assert.equal(collapseEnv.wheelListeners(), 0)
+  assert.equal(collapseEnv.userListeners(), 0)
+  assert.equal(collapseEnv.scrollListeners(), 0)
+
+  const switchObserver = fakeResizeObserver()
+  const switchEnv = setupController(t, { turns: [1, 2, 3, 4, 5, 6, 7, 8], expanded: true, resizeObserver: switchObserver.ResizeObserver })
+  for (let i = 0; i < 3; i += 1) switchEnv.clock.stepBatch()
+  assert.equal(switchObserver.active().length, 1)
+  switchEnv.controller.begin('room-2', null)
+  assert.equal(switchObserver.active().length, 0)
+  assert.equal(switchEnv.wheelListeners(), 0)
+  assert.equal(switchEnv.userListeners(), 0)
+  assert.equal(switchEnv.scrollListeners(), 0)
+
+  const stopObserver = fakeResizeObserver()
+  const stopEnv = setupController(t, { turns: [1, 2, 3, 4, 5, 6, 7, 8], expanded: true, resizeObserver: stopObserver.ResizeObserver })
+  for (let i = 0; i < 3; i += 1) stopEnv.clock.stepBatch()
+  assert.equal(stopObserver.active().length, 1)
+  stopEnv.stop()
+  assert.equal(stopObserver.active().length, 0)
+  assert.equal(stopEnv.wheelListeners(), 0)
+  assert.equal(stopEnv.scrollListeners(), 0)
 })
 
 test('collapsing drops hidden active and pending turns; re-expanding fills viewport-first again', (t) => {
@@ -492,7 +843,7 @@ test('collapsing drops hidden active and pending turns; re-expanding fills viewp
   assert.equal(read().pendingCount, 0)
   assert.equal(env.clock.frames.size, 0)
   assert.equal(env.clock.timers.size, 0)
-  assert.equal(env.scrollListeners(), 0)
+  assert.equal(env.scrollListeners(), 1)
 })
 
 test('background old-history fill cancels immediately on collapse, switch, or stop with no residual timer, frame, or listener', (t) => {
@@ -785,7 +1136,7 @@ test('expanded old history ignores off-layout zero-box rows instead of activatin
   assert.equal(read().pendingCount, 0)
   assert.equal(env.clock.frames.size, 0)
   assert.equal(env.clock.timers.size, 0)
-  assert.equal(env.scrollListeners(), 0)
+  assert.equal(env.scrollListeners(), 1)
 })
 
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms))
