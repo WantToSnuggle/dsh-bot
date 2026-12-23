@@ -44138,6 +44138,9 @@ function roomHistoryPlan(snapshot, keep = ROOM_HISTORY_KEEP) {
     recentTurns
   };
 }
+function roomHistoryPlanIsEmpty(plan) {
+  return plan !== null && plan !== void 0 && plan.totalTurns === 0;
+}
 function roomHistoryDecision(state, sessionId, turn) {
   if (!state?.active || state.sessionId !== sessionId && state.roomId !== sessionId) return "show";
   if (!Number.isInteger(turn)) return "show";
@@ -44193,6 +44196,7 @@ function createRoomHistoryController({
   let pendingProbeTimer = null;
   let probeTarget = false;
   let recentTurns = [];
+  let seenTurns = false;
   let cleanup = null;
   const subscriptions = [];
   const readRoster3 = () => {
@@ -44433,6 +44437,7 @@ function createRoomHistoryController({
       boundMain = activeMain;
       expanded = false;
       recentTurns = [];
+      seenTurns = false;
       readyDeadline = now3() + targetTimeoutMs;
       stopRetry();
       unbindTarget();
@@ -44449,6 +44454,8 @@ function createRoomHistoryController({
     if (!room2) {
       stopRetry();
       unbindTarget();
+      recentTurns = [];
+      seenTurns = false;
       publish2(EMPTY_ROOM_HISTORY);
       return;
     }
@@ -44465,7 +44472,8 @@ function createRoomHistoryController({
       }
     }
     const plan = snapshot === void 0 || snapshot === null ? null : roomHistoryPlan(snapshot, keep);
-    if (plan === null && now3() < readyDeadline) {
+    const emptyPending = roomHistoryPlanIsEmpty(plan) && !seenTurns;
+    if ((plan === null || emptyPending) && now3() < readyDeadline) {
       publish2({
         active: true,
         sessionId: activeMain,
@@ -44481,6 +44489,7 @@ function createRoomHistoryController({
       return;
     }
     stopRetry();
+    seenTurns = plan !== null && plan.totalTurns > 0;
     recentTurns = plan?.recentTurns ?? [];
     const nextHidden = plan && plan.hiddenCount > 0 ? plan.hiddenTurns : EMPTY_TURN_SET;
     const pendingMatch = pending && (pending.sessionId === activeMain || pending.roomId === roomId);
@@ -44997,6 +45006,7 @@ function progressivePlan(snapshot, keep = ROOM_HISTORY_KEEP) {
   for (let index = 0; index < turns2.length; index += 1) rankByTurn.set(turns2[index], index);
   return {
     turns: turns2,
+    totalTurns: turns2.length,
     rankByTurn,
     keyByTurn,
     turnByKey,
@@ -45614,7 +45624,7 @@ function createProgressiveController({
       }
     }
     const nextPlan = snapshot === void 0 || snapshot === null ? null : progressivePlan(snapshot, keep);
-    const emptyPending = nextPlan !== null && nextPlan.turns.length === 0 && latestTurn === null;
+    const emptyPending = roomHistoryPlanIsEmpty(nextPlan) && latestTurn === null;
     if (nextPlan === null || emptyPending) {
       if (now3() < readyDeadline) {
         fallback = false;

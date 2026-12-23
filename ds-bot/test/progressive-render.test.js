@@ -790,7 +790,13 @@ test('expanded old history ignores off-layout zero-box rows instead of activatin
 
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms))
 
-const setupIntegrated = (t, { main = 'room-1', turns = [1, 2, 3, 4, 5, 6, 7, 8], otherTurns = [1, 2] } = {}) => {
+const setupIntegrated = (t, {
+  main = 'room-1',
+  turns = [1, 2, 3, 4, 5, 6, 7, 8],
+  otherTurns = [1, 2],
+  roomOneSnapshot = snapshotOf(turns),
+  targetTimeoutMs = 500,
+} = {}) => {
   const dom = new JSDOM('<!doctype html><html><body><div id="scroll" data-bt-scroll><div id="flow" data-bt-flow></div></div></body></html>', { url: 'http://localhost/' })
   const document = dom.window.document
   const flow = document.querySelector('#flow')
@@ -801,7 +807,7 @@ const setupIntegrated = (t, { main = 'room-1', turns = [1, 2, 3, 4, 5, 6, 7, 8],
   const sessions = createSource({ main })
   const surface = createSource({ mode: 'bot' })
   const targets = {
-    'room-1': createSource(snapshotOf(turns)),
+    'room-1': createSource(roomOneSnapshot),
     'room-2': createSource(snapshotOf(otherTurns)),
   }
   let mainId = main
@@ -817,6 +823,7 @@ const setupIntegrated = (t, { main = 'room-1', turns = [1, 2, 3, 4, 5, 6, 7, 8],
     now: clock.nowFn,
     setTimeout: clock.setTimeout,
     clearTimeout: clock.clearTimeout,
+    targetTimeoutMs,
     pendingProbeMs: 150,
     mountPending: info => progressive?.isPending(info?.sessionId) === true,
   })
@@ -835,7 +842,7 @@ const setupIntegrated = (t, { main = 'room-1', turns = [1, 2, 3, 4, 5, 6, 7, 8],
     cancelAnimationFrame: clock.cancelAnimationFrame,
     viewportMargin: 40,
     mountHoldMs: 120,
-    targetTimeoutMs: 500,
+    targetTimeoutMs,
   })
   progressive = progressiveController
   const anchors = new Map()
@@ -878,6 +885,8 @@ const setupIntegrated = (t, { main = 'room-1', turns = [1, 2, 3, 4, 5, 6, 7, 8],
     targets,
     progressive: progressiveController,
     roomHistory,
+    stopProgressive,
+    stopRoom,
     show: (sessionId) => {
       mainId = sessionId
       sessions.set({ main: sessionId, tick: clock.now })
@@ -977,5 +986,81 @@ test('real controllers keep recent messageId-only jumps folded in the same sessi
     const row = env.document.querySelector('[data-bt-message-id="line:7"]')
     assert.ok(row)
     assert.ok(row.classList.contains('bt-message-jump'))
+  }
+})
+
+test('real controllers keep cold empty snapshots loading until real history resolves recent and old jumps', async (t) => {
+  for (const scenario of [
+    { messageId: 'line:7', expanded: false },
+    { messageId: 'line:1', expanded: true },
+  ]) {
+    const env = setupIntegrated(t, {
+      main: 'room-2',
+      roomOneSnapshot: snapshotOf([]),
+      targetTimeoutMs: 3000,
+    })
+    const jump = messageJumpTarget('room-1', {
+      group: true,
+      role: 'response',
+      messageId: scenario.messageId,
+      sessionIds: ['room-1', 'room-2'],
+    })
+    assert.equal(jump.turn, undefined)
+    env.progressive.begin('room-1', jump)
+    assert.equal(env.roomHistory.expandFor('room-1', jump), false)
+    env.show('room-1')
+    assert.equal(env.roomHistory.source.getSnapshot().ready, false, `${scenario.messageId}: empty snapshot stays loading`)
+    assert.equal(env.roomHistory.source.getSnapshot().expanded, false)
+    assert.equal(env.progressive.source.getSnapshot().ready, false)
+
+    env.clock.advance(700)
+    assert.equal(env.roomHistory.source.getSnapshot().ready, false, `${scenario.messageId}: empty snapshot still waits past 600ms`)
+    assert.equal(env.roomHistory.source.getSnapshot().expanded, false, `${scenario.messageId}: mount grace must not start before data arrives`)
+    assert.equal(env.progressive.source.getSnapshot().ready, false)
+
+    env.targets['room-1'].set(snapshotOf([1, 2, 3, 4, 5, 6, 7, 8]))
+    assert.equal(env.roomHistory.source.getSnapshot().ready, true)
+    assert.equal(env.roomHistory.source.getSnapshot().expanded, false, `${scenario.messageId}: real history starts folded`)
+    assert.equal(env.progressive.source.getSnapshot().ready, true)
+    assert.equal(env.progressive.source.getSnapshot().activeTurns.size, 0)
+    assert.equal(env.progressive.source.getSnapshot().pendingCount, 5)
+
+    for (let i = 0; i < 5; i += 1) env.clock.stepBatch()
+    assert.equal(env.progressive.source.getSnapshot().pendingCount, 0)
+    if (scenario.expanded) {
+      env.clock.advance(150)
+      assert.equal(env.roomHistory.source.getSnapshot().expanded, true, 'old target expands after real history mounts')
+      for (let i = 0; i < 3; i += 1) env.clock.stepBatch()
+      assert.equal(env.progressive.source.getSnapshot().activeTurns.has(1), true)
+    } else {
+      assert.deepEqual([...env.progressive.source.getSnapshot().activeTurns].sort((a, b) => a - b), [4, 5, 6, 7, 8])
+      env.clock.advance(150)
+      assert.equal(env.roomHistory.source.getSnapshot().expanded, false, 'recent target stays folded')
+      assert.equal(env.document.querySelectorAll('[data-bt-room-collapsed]').length, 3)
+    }
+    assert.equal(env.clock.frames.size, 0, `${scenario.messageId}: no residual frames after resolution`)
+    assert.equal(env.clock.timers.size, 0, `${scenario.messageId}: no residual probe or retry timers after resolution`)
+    assert.ok(findMessageRow(env.document, { sessionId: 'room-1', messageId: scenario.messageId }))
+
+    const outcomes = []
+    const cancel = jumpToMessageThroughHistory(env.document, jump, () => 'room-1', () => true, null, {
+      settleMs: 1000,
+      onFinished: (outcome) => {
+        outcomes.push(outcome)
+        env.progressive.finishJump()
+      },
+    })
+    t.after(cancel)
+    await delay(40)
+    assert.deepEqual(outcomes, ['found'], scenario.messageId)
+    assert.equal(env.roomHistory.source.getSnapshot().expanded, scenario.expanded, scenario.messageId)
+    const row = env.document.querySelector(`[data-bt-message-id="${scenario.messageId}"]`)
+    assert.ok(row)
+    assert.ok(row.classList.contains('bt-message-jump'))
+
+    env.stopRoom()
+    env.stopProgressive()
+    assert.equal(env.clock.frames.size, 0, `${scenario.messageId}: no residual frames after stop`)
+    assert.equal(env.clock.timers.size, 0, `${scenario.messageId}: no residual timers after stop`)
   }
 })

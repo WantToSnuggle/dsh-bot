@@ -97,6 +97,10 @@ export function roomHistoryPlan(snapshot, keep = ROOM_HISTORY_KEEP) {
   }
 }
 
+export function roomHistoryPlanIsEmpty(plan) {
+  return plan !== null && plan !== undefined && plan.totalTurns === 0
+}
+
 export function roomHistoryDecision(state, sessionId, turn) {
   if (!state?.active || (state.sessionId !== sessionId && state.roomId !== sessionId)) return 'show'
   if (!Number.isInteger(turn)) return 'show'
@@ -156,6 +160,7 @@ export function createRoomHistoryController({
   let pendingProbeTimer = null
   let probeTarget = false
   let recentTurns = []
+  let seenTurns = false
   let cleanup = null
   const subscriptions = []
 
@@ -360,6 +365,7 @@ export function createRoomHistoryController({
       boundMain = activeMain
       expanded = false
       recentTurns = []
+      seenTurns = false
       readyDeadline = now() + targetTimeoutMs
       stopRetry()
       unbindTarget()
@@ -379,6 +385,8 @@ export function createRoomHistoryController({
     if (!room) {
       stopRetry()
       unbindTarget()
+      recentTurns = []
+      seenTurns = false
       publish(EMPTY_ROOM_HISTORY)
       return
     }
@@ -393,7 +401,8 @@ export function createRoomHistoryController({
       try { snapshot = target.getSnapshot() } catch { snapshot = undefined }
     }
     const plan = snapshot === undefined || snapshot === null ? null : roomHistoryPlan(snapshot, keep)
-    if (plan === null && now() < readyDeadline) {
+    const emptyPending = roomHistoryPlanIsEmpty(plan) && !seenTurns
+    if ((plan === null || emptyPending) && now() < readyDeadline) {
       publish({
         active: true,
         sessionId: activeMain,
@@ -409,6 +418,7 @@ export function createRoomHistoryController({
       return
     }
     stopRetry()
+    seenTurns = plan !== null && plan.totalTurns > 0
     recentTurns = plan?.recentTurns ?? []
 
     const nextHidden = plan && plan.hiddenCount > 0 ? plan.hiddenTurns : EMPTY_TURN_SET

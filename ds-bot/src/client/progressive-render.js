@@ -1,7 +1,7 @@
 import { createElement as h } from 'react'
 import { bareToolName } from '../shared/meta-tools.js'
 import { estimateBubbleSize } from './lazy-render.js'
-import { chatNodeTurn, isVisibleChatNode, ROOM_HISTORY_KEEP, roomHistoryDecision, roomHistoryPlan, turnTailTurn } from './room-history.js'
+import { chatNodeTurn, isVisibleChatNode, ROOM_HISTORY_KEEP, roomHistoryDecision, roomHistoryPlan, roomHistoryPlanIsEmpty, turnTailTurn } from './room-history.js'
 import { createSource } from './sources.js'
 import { contentText } from './text.js'
 import { CARD_TOOLS, EVENT_TOOLS } from './transcript-compaction.js'
@@ -76,6 +76,7 @@ export function progressivePlan(snapshot, keep = ROOM_HISTORY_KEEP) {
   for (let index = 0; index < turns.length; index += 1) rankByTurn.set(turns[index], index)
   return {
     turns,
+    totalTurns: turns.length,
     rankByTurn,
     keyByTurn,
     turnByKey,
@@ -682,7 +683,7 @@ export function createProgressiveController({
       try { snapshot = target.getSnapshot() } catch { snapshot = undefined }
     }
     const nextPlan = snapshot === undefined || snapshot === null ? null : progressivePlan(snapshot, keep)
-    const emptyPending = nextPlan !== null && nextPlan.turns.length === 0 && latestTurn === null
+    const emptyPending = roomHistoryPlanIsEmpty(nextPlan) && latestTurn === null
     if (nextPlan === null || emptyPending) {
       if (now() < readyDeadline) {
         fallback = false
