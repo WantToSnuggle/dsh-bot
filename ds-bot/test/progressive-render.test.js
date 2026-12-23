@@ -373,7 +373,7 @@ test('bottom anchoring keeps the scroller pinned after a batch grows content', (
   assert.equal(env.getScrollTop(), 1100)
 })
 
-test('expanded old history renders viewport-first on scroll and leaves offscreen turns pending', (t) => {
+test('expanded old history prioritizes viewport then fills offscreen turns newest to oldest without scrolling', (t) => {
   const env = setupController(t, { turns: [1, 2, 3, 4, 5, 6, 7, 8], expanded: true })
   env.moveRows(new Map([
     [1, { top: 100, bottom: 140 }],
@@ -388,30 +388,68 @@ test('expanded old history renders viewport-first on scroll and leaves offscreen
   const read = () => env.controller.source.getSnapshot()
   const order = []
   for (let i = 0; i < 8; i += 1) {
-    const before = read().activeTurns.size
+    const before = new Set(read().activeTurns)
     env.clock.stepBatch()
-    const active = [...read().activeTurns]
-    if (active.length > before) order.push(active[active.length - 1])
+    const added = [...read().activeTurns].filter(turn => !before.has(turn))
+    assert.equal(added.length, 1, 'each batch yields after activating one turn')
+    order.push(added[0])
   }
-  assert.deepEqual(order.slice(0, 6), [8, 7, 6, 5, 4, 1])
-  assert.deepEqual([...read().activeTurns].sort((a, b) => a - b), [1, 4, 5, 6, 7, 8])
-  assert.equal(read().pendingCount, 2)
+  assert.deepEqual(order, [8, 7, 6, 5, 4, 1, 3, 2])
+  assert.deepEqual([...read().activeTurns].sort((a, b) => a - b), [1, 2, 3, 4, 5, 6, 7, 8])
+  assert.equal(read().pendingCount, 0)
   assert.equal(env.clock.frames.size, 0)
   assert.equal(env.clock.timers.size, 0)
-  assert.equal(env.scrollListeners(), 1)
+  assert.equal(env.scrollListeners(), 0)
+})
 
-  env.moveRows(new Map([[2, { top: 200, bottom: 240 }]]))
+test('scrolling preempts a queued background batch with viewport-priority turns', (t) => {
+  const env = setupController(t, { turns: [1, 2, 3, 4, 5, 6, 7, 8], expanded: true })
+  const read = () => env.controller.source.getSnapshot()
+  env.clock.stepBatch()
+  env.clock.stepBatch()
+  assert.deepEqual([...read().activeTurns].sort((a, b) => a - b), [7, 8])
+  assert.equal(env.clock.frames.size, 1)
+
+  env.moveRows(new Map([[2, { top: 100, bottom: 140 }]]))
   env.scroller.dispatchEvent(new env.dom.window.Event('scroll'))
   assert.equal(env.clock.frames.size, 1)
   env.clock.stepBatch()
-  assert.deepEqual([...read().activeTurns].sort((a, b) => a - b), [1, 2, 4, 5, 6, 7, 8])
-  assert.equal(read().pendingCount, 1)
+  assert.equal(read().activeTurns.has(2), true)
+  assert.equal(read().activeTurns.has(6), false, 'queued offscreen turn yields to the newly visible turn')
 
-  env.moveRows(new Map([[3, { top: 300, bottom: 340 }]]))
-  env.scroller.dispatchEvent(new env.dom.window.Event('scroll'))
-  env.clock.stepBatch()
+  const rest = []
+  while (read().pendingCount > 0) {
+    const before = new Set(read().activeTurns)
+    env.clock.stepBatch()
+    rest.push([...read().activeTurns].find(turn => !before.has(turn)))
+  }
+  assert.deepEqual(rest, [6, 5, 4, 3, 1])
+  assert.equal(env.clock.frames.size, 0)
+  assert.equal(env.clock.timers.size, 0)
+  assert.equal(env.scrollListeners(), 0)
+})
+
+test('background old-history batches keep bottom scroll anchoring', (t) => {
+  const env = setupController(t, { turns: [1, 2, 3, 4, 5, 6, 7, 8], expanded: true })
+  const read = () => env.controller.source.getSnapshot()
+  let contentHeight = 1000
+  let top = 500
+  Object.defineProperty(env.scroller, 'scrollHeight', { get: () => contentHeight, configurable: true })
+  Object.defineProperty(env.scroller, 'scrollTop', {
+    get: () => top,
+    set: (value) => { top = Math.max(0, Math.min(Number(value) || 0, contentHeight - 500)) },
+    configurable: true,
+  })
+  env.controller.source.subscribe(() => {
+    contentHeight = 1000 + read().activeTurns.size * 100
+  })
+  for (let i = 0; i < 8; i += 1) env.clock.stepBatch()
   assert.deepEqual([...read().activeTurns].sort((a, b) => a - b), [1, 2, 3, 4, 5, 6, 7, 8])
   assert.equal(read().pendingCount, 0)
+  assert.equal(top, 1300)
+  assert.equal(contentHeight - top - 500, 0)
+  assert.equal(env.clock.frames.size, 0)
+  assert.equal(env.clock.timers.size, 0)
   assert.equal(env.scrollListeners(), 0)
 })
 
@@ -445,8 +483,47 @@ test('collapsing drops hidden active and pending turns; re-expanding fills viewp
   env.clock.stepBatch()
   assert.deepEqual([...read().activeTurns].sort((a, b) => a - b), [1, 4, 5, 6, 7, 8])
   assert.equal(read().pendingCount, 2)
-  assert.equal(env.clock.frames.size, 0)
+  assert.equal(env.clock.frames.size, 1)
   assert.equal(env.scrollListeners(), 1)
+  env.clock.stepBatch()
+  assert.deepEqual([...read().activeTurns].sort((a, b) => a - b), [1, 3, 4, 5, 6, 7, 8])
+  env.clock.stepBatch()
+  assert.deepEqual([...read().activeTurns].sort((a, b) => a - b), [1, 2, 3, 4, 5, 6, 7, 8])
+  assert.equal(read().pendingCount, 0)
+  assert.equal(env.clock.frames.size, 0)
+  assert.equal(env.clock.timers.size, 0)
+  assert.equal(env.scrollListeners(), 0)
+})
+
+test('background old-history fill cancels immediately on collapse, switch, or stop with no residual timer, frame, or listener', (t) => {
+  const envCollapse = setupController(t, { turns: [1, 2, 3, 4, 5, 6, 7, 8], expanded: true })
+  for (let i = 0; i < 5; i += 1) envCollapse.clock.stepBatch()
+  assert.deepEqual([...envCollapse.controller.source.getSnapshot().activeTurns].sort((a, b) => a - b), [4, 5, 6, 7, 8])
+  assert.equal(envCollapse.controller.source.getSnapshot().pendingCount, 3)
+  assert.equal(envCollapse.clock.frames.size, 1)
+  envCollapse.roomHistory.set({ ...envCollapse.roomHistory.getSnapshot(), expanded: false })
+  assert.equal(envCollapse.controller.source.getSnapshot().pendingCount, 0)
+  assert.equal(envCollapse.clock.frames.size, 0)
+  assert.equal(envCollapse.clock.timers.size, 0)
+  assert.equal(envCollapse.scrollListeners(), 0)
+
+  const envSwitch = setupController(t, { turns: [1, 2, 3, 4, 5, 6, 7, 8], expanded: true })
+  for (let i = 0; i < 5; i += 1) envSwitch.clock.stepBatch()
+  assert.equal(envSwitch.clock.frames.size, 1)
+  envSwitch.controller.begin('room-2', null)
+  assert.equal(envSwitch.controller.source.getSnapshot().pendingCount, 0)
+  assert.equal(envSwitch.clock.frames.size, 0)
+  assert.equal(envSwitch.clock.timers.size, 0)
+  assert.equal(envSwitch.scrollListeners(), 0)
+
+  const envStop = setupController(t, { turns: [1, 2, 3, 4, 5, 6, 7, 8], expanded: true })
+  for (let i = 0; i < 2; i += 1) envStop.clock.stepBatch()
+  assert.equal(envStop.clock.frames.size, 1)
+  envStop.stop()
+  assert.equal(envStop.controller.source.getSnapshot().active, false)
+  assert.equal(envStop.clock.frames.size, 0)
+  assert.equal(envStop.clock.timers.size, 0)
+  assert.equal(envStop.scrollListeners(), 0)
 })
 
 test('switching away, collapsing or stopping cancels pending batches and leaves no timer or listener', (t) => {
@@ -697,17 +774,18 @@ test('expanded old history ignores off-layout zero-box rows instead of activatin
   const read = () => env.controller.source.getSnapshot()
   const order = []
   for (let i = 0; i < 8; i += 1) {
-    const before = read().activeTurns.size
+    const before = new Set(read().activeTurns)
     env.clock.stepBatch()
-    const active = [...read().activeTurns]
-    if (active.length > before) order.push(active[active.length - 1])
+    const added = [...read().activeTurns].filter(turn => !before.has(turn))
+    assert.equal(added.length, 1)
+    order.push(added[0])
   }
-  assert.deepEqual(order, [8, 7, 6, 5, 4])
-  assert.deepEqual([...read().activeTurns].sort((a, b) => a - b), [4, 5, 6, 7, 8])
-  assert.equal(read().pendingCount, 3)
+  assert.deepEqual(order, [8, 7, 6, 5, 4, 3, 2, 1])
+  assert.deepEqual([...read().activeTurns].sort((a, b) => a - b), [1, 2, 3, 4, 5, 6, 7, 8])
+  assert.equal(read().pendingCount, 0)
   assert.equal(env.clock.frames.size, 0)
   assert.equal(env.clock.timers.size, 0)
-  assert.equal(env.scrollListeners(), 1)
+  assert.equal(env.scrollListeners(), 0)
 })
 
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms))

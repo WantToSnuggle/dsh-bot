@@ -45371,12 +45371,13 @@ function createProgressiveController({
     const visibleTurns = [...visible.keys()].filter(pending).sort((a, b2) => b2 - a);
     if (visibleTurns.length > 0) return visibleTurns[0];
     if (jumpPending) {
-      const all = [...pendingTurns].filter(pending).sort((a, b2) => b2 - a);
-      if (all.length > 0) return all[0];
+      const all2 = [...pendingTurns].filter(pending).sort((a, b2) => b2 - a);
+      if (all2.length > 0) return all2[0];
     }
     const recent = recentTurns.filter(pending);
     if (recent.length > 0) return recent[recent.length - 1];
-    return null;
+    const all = [...pendingTurns].filter(pending).sort((a, b2) => b2 - a);
+    return all.length > 0 ? all[0] : null;
   };
   const captureScroll = () => {
     const scroller = scrollerElement();
@@ -45443,6 +45444,11 @@ function createProgressiveController({
         pendingSnap.cancelled = true;
         cancelRestore();
       }
+    }
+    if (batchCancel && selectNextTurn() !== queuedTurn) {
+      cancelBatch();
+      syncScheduler();
+      return;
     }
     syncScheduler();
   };

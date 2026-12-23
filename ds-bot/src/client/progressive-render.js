@@ -450,7 +450,8 @@ export function createProgressiveController({
     }
     const recent = recentTurns.filter(pending)
     if (recent.length > 0) return recent[recent.length - 1]
-    return null
+    const all = [...pendingTurns].filter(pending).sort((a, b) => b - a)
+    return all.length > 0 ? all[0] : null
   }
   const captureScroll = () => {
     const scroller = scrollerElement()
@@ -516,6 +517,11 @@ export function createProgressiveController({
         pendingSnap.cancelled = true
         cancelRestore()
       }
+    }
+    if (batchCancel && selectNextTurn() !== queuedTurn) {
+      cancelBatch()
+      syncScheduler()
+      return
     }
     syncScheduler()
   }
