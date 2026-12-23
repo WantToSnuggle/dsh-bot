@@ -45444,14 +45444,17 @@ function createProgressiveController({
   };
   const jumpActive = () => jump !== null || jumpPending;
   const rememberScroll = (scroller) => {
-    const metrics = scrollMetrics(scroller);
-    lastScrollTop = metrics.top;
+    lastScrollTop = scrollMetrics(scroller).top;
   };
-  const pinBottom = (scroller) => {
+  const pinBottom = (scroller, metrics) => {
     if (!scroller) return;
-    const metrics = scrollMetrics(scroller);
-    if (metrics.gap > 2) scroller.scrollTop = metrics.height;
-    rememberScroll(scroller);
+    const current2 = metrics ?? scrollMetrics(scroller);
+    if (current2.gap > 2) {
+      scroller.scrollTop = current2.height;
+      lastScrollTop = Math.max(0, current2.height - current2.client);
+    } else {
+      lastScrollTop = current2.top;
+    }
   };
   const nearBottomTolerance = (clientHeight) => Math.max(8, Math.min(96, Math.round((Number(clientHeight) || 0) * 0.15)));
   const contentElement = () => {
@@ -45462,10 +45465,10 @@ function createProgressiveController({
     const scroller = scrollerElement();
     return scroller?.firstElementChild ?? scroller ?? null;
   };
-  const captureScroll = () => {
-    const scroller = scrollerElement();
+  const captureScroll = (targetScroller, providedMetrics) => {
+    const scroller = targetScroller === void 0 ? scrollerElement() : targetScroller;
     if (!scroller) return null;
-    const metrics = scrollMetrics(scroller);
+    const metrics = providedMetrics ?? scrollMetrics(scroller);
     if (jumpActive()) {
       stickyBottom = false;
       scrollSampled = true;
@@ -45597,8 +45600,8 @@ function createProgressiveController({
         lastScrollTop = metrics.top;
       } else if (!scrollSampled && !jumpActive()) {
         if (metrics.gap <= nearBottomTolerance(metrics.client)) {
-          captureScroll();
-          if (stickyBottom) pinBottom(scroller);
+          captureScroll(scroller, metrics);
+          if (stickyBottom) pinBottom(scroller, metrics);
         } else {
           lastScrollTop = metrics.top;
         }
@@ -45606,10 +45609,10 @@ function createProgressiveController({
         if (movedUp && (pointerDrag || touchScrolling)) releaseSticky();
         lastScrollTop = metrics.top;
         if (stickyBottom && !jumpActive() && metrics.gap > 2) {
-          pinBottom(scroller);
+          pinBottom(scroller, metrics);
         } else if (!stickyBottom && scrollSampled && !jumpActive() && metrics.gap <= 4) {
           stickyBottom = true;
-          pinBottom(scroller);
+          pinBottom(scroller, metrics);
         }
       }
     }
@@ -45747,8 +45750,8 @@ function createProgressiveController({
           if (scroller) {
             const metrics = scrollMetrics(scroller);
             if (metrics.gap <= nearBottomTolerance(metrics.client)) {
-              const initial = captureScroll();
-              if (initial?.atBottom) pinBottom(initial.scroller);
+              const initial = captureScroll(scroller, metrics);
+              if (initial?.atBottom) pinBottom(initial.scroller, metrics);
             }
           }
         }

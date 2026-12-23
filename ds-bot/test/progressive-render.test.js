@@ -140,10 +140,10 @@ const fakeResizeObserver = () => {
 const clampScroller = (env, { top, contentHeight, clientHeight = 500 }) => {
   let scrollTop = top
   let height = contentHeight
-  Object.defineProperty(env.scroller, 'scrollHeight', { get: () => height, configurable: true })
-  Object.defineProperty(env.scroller, 'clientHeight', { get: () => clientHeight, configurable: true })
+  Object.defineProperty(env.scroller, 'scrollHeight', { get: () => { env.metricsReads.height += 1; return height }, configurable: true })
+  Object.defineProperty(env.scroller, 'clientHeight', { get: () => { env.metricsReads.client += 1; return clientHeight }, configurable: true })
   Object.defineProperty(env.scroller, 'scrollTop', {
-    get: () => scrollTop,
+    get: () => { env.metricsReads.top += 1; return scrollTop },
     set: (value) => {
       scrollTop = Math.max(0, Math.min(Number(value) || 0, Math.max(0, height - clientHeight)))
     },
@@ -192,17 +192,18 @@ const setupController = (t, {
   let scrollTop = initialTop
   let extraHeight = 0
   const baseHeight = 1000
+  const metricsReads = { top: 0, height: 0, client: 0 }
   Object.defineProperty(scroller, 'scrollTop', {
-    get: () => scrollTop,
+    get: () => { metricsReads.top += 1; return scrollTop },
     set: (value) => { scrollTop = Number(value) || 0 },
     configurable: true,
   })
   Object.defineProperty(scroller, 'scrollHeight', {
-    get: () => baseHeight + extraHeight,
+    get: () => { metricsReads.height += 1; return baseHeight + extraHeight },
     configurable: true,
   })
   Object.defineProperty(scroller, 'clientHeight', {
-    get: () => 500,
+    get: () => { metricsReads.client += 1; return 500 },
     configurable: true,
   })
   const listenerCounts = new Map()
@@ -282,6 +283,8 @@ const setupController = (t, {
     moveRows,
     setScrollHeightExtra,
     getScrollTop,
+    metricsReads,
+    resetMetricsReads: () => { metricsReads.top = 0; metricsReads.height = 0; metricsReads.client = 0 },
     scrollListeners: () => listenerCounts.get('scroll') ?? 0,
     wheelListeners: () => listenerCounts.get('wheel') ?? 0,
     userListeners,
@@ -551,6 +554,39 @@ test('near-bottom attach pins an early gap before the first batch', (t) => {
   observer.trigger()
   assert.equal(scroll.gap(), 0)
   assert.equal(scroll.getTop(), 500)
+})
+
+test('near-bottom attach reads scroll metrics once', (t) => {
+  const env = setupController(t, { turns: [1, 2, 3] })
+  assert.equal(env.metricsReads.top, 1)
+  assert.equal(env.metricsReads.height, 1)
+  assert.equal(env.metricsReads.client, 1)
+})
+
+test('a batch reads scroll metrics once for capture and once for restore', (t) => {
+  const env = setupController(t, { turns: [1, 2, 3] })
+  const read = () => env.controller.source.getSnapshot()
+  env.controller.source.subscribe(() => {
+    env.setScrollHeightExtra(read().activeTurns.size * 100)
+  })
+  env.resetMetricsReads()
+  env.clock.stepBatch()
+  assert.equal(env.getScrollTop(), 1100)
+  assert.equal(env.metricsReads.top, 2)
+  assert.equal(env.metricsReads.height, 2)
+  assert.equal(env.metricsReads.client, 2)
+})
+
+test('a scroll pin reads scroll metrics once', (t) => {
+  const env = setupController(t, { turns: [1, 2, 3] })
+  const scroll = clampScroller(env, { top: 500, contentHeight: 1000 })
+  env.resetMetricsReads()
+  scroll.setHeight(1500)
+  env.scroller.dispatchEvent(new env.dom.window.Event('scroll'))
+  assert.equal(scroll.gap(), 0)
+  assert.equal(env.metricsReads.top, 1)
+  assert.equal(env.metricsReads.height, 1)
+  assert.equal(env.metricsReads.client, 1)
 })
 
 test('ResizeObserver pins the scroller when content grows asynchronously while at bottom', (t) => {
