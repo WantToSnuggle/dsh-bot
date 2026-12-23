@@ -1,6 +1,8 @@
 // Simplified Chinese (zh) localization for DS Bot client and host messages.
 
 export const ZH = {
+  'Earlier group messages are folded · Expand ({count})': '更早的群聊消息已折叠 · 展开（{count} 条）',
+  'Collapse earlier group messages': '收起更早的群聊消息',
   'Image too large for {provider}. Send a smaller image or switch models.': '图片超出 {provider} 限制。请发送更小的图片或切换模型。',
   'Sign in to DeepSeek to use cloud speech recognition': '请登录 DeepSeek 账号以使用云端语音识别',
   'Session is busy. Try again shortly.': '当前会话正在运行中，请稍后再试。',

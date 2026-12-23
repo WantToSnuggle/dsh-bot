@@ -70,6 +70,8 @@ const ANCHOR_ATTRS = ['data-bt-center', 'data-bt-flow', 'data-bt-scroll', 'data-
 const ANCHOR_SELS = ANCHOR_ATTRS.map(attr => `[${attr}]`)
 const [SEL_CENTER, SEL_FLOW, SEL_SCROLL, SEL_COLUMN] = ANCHOR_SELS
 const STRUCTURAL_SELECTOR = `${ANCHOR_SELS},.bt-earlier`
+const ROOM_HISTORY_STRUCTURAL_SELECTOR = `${STRUCTURAL_SELECTOR},.bt-clean-earlier,[data-bt-clean-earlier]`
+const readRoomHistory = state => state
 const SEL_COMPOSER = '[data-bt-composer]'
 const SEL_TO_BOTTOM = '[data-bt-to-bottom]'
 const ATTR_FOLLOW = 'data-bt-following-tail'
@@ -224,13 +226,159 @@ export function InlineCleanHistory({ sessionId, headRef, roster, actions, useUi,
   )
 }
 
+function findRoomHistoryAnchor(scope, ownHost) {
+  const flow = scope.querySelector(SEL_FLOW)
+  if (flow) {
+    const parent = flow.parentElement
+    if (!parent) return null
+    const prev = flow.previousElementSibling
+    const clean = prev && prev !== ownHost && prev.matches?.('.bt-clean-earlier,[data-bt-clean-earlier]') ? prev : null
+    return { parent, before: clean ?? flow }
+  }
+  const scroller = scope.querySelector(SEL_SCROLL)
+  if (!scroller) return null
+  const column = scroller.querySelector(SEL_COLUMN) ?? scroller
+  for (const child of Array.from(column.children ?? [])) {
+    if (child !== ownHost && child.matches?.('.bt-clean-earlier,[data-bt-clean-earlier]')) {
+      return { parent: column, after: child }
+    }
+  }
+  return { parent: column, before: column.firstChild }
+}
+
+function roomHistoryShown(state, sessionId, roomId, away) {
+  return !away && state?.active === true && state.ready === true && state.foldable === true
+    && (state.sessionId === sessionId || (roomId !== undefined && state.roomId === roomId))
+}
+
+export function RoomHistoryBar({ sessionId, roomId, headRef, useRoomHistory, actions, away = false }) {
+  const history = useRoomHistory(readRoomHistory)
+  const shown = roomHistoryShown(history, sessionId, roomId, away)
+  const [portal, setPortal] = useState(null)
+  useEffect(() => {
+    if (!shown || typeof document === 'undefined') {
+      setPortal(null)
+      return undefined
+    }
+    const host = document.createElement('div')
+    host.className = 'bt-room-history'
+    host.setAttribute('data-bt-room-history', '')
+    let frame = 0
+    let scheduled = false
+    let active = true
+    const scopeOf = () => {
+      if (headRef) {
+        const head = headRef.current
+        if (!head?.isConnected) return null
+        syncHostAncestors(head)
+        return head.closest?.(SEL_CENTER) ?? null
+      }
+      return document.querySelector(SEL_CENTER) ?? null
+    }
+    const root = document.body ?? document.documentElement
+    let observed = []
+    const bindObserver = (scope) => {
+      if (!observer) return
+      const next = scope?.isConnected && host.isConnected && scope.contains(host) ? [scope] : [root]
+      if (next[0] === scope) {
+        for (let p = scope.parentNode; p?.nodeType === 1; p = p.parentNode) {
+          next.push(p)
+          if (p === root) break
+        }
+      }
+      if (next.length === observed.length && next.every((n, i) => n === observed[i])) return
+      observer.disconnect()
+      observed = next
+      observer.observe(next[0], { childList: true, subtree: true, attributes: true, attributeFilter: ANCHOR_ATTRS })
+      for (let i = 1; i < next.length; i += 1) observer.observe(next[i], { childList: true })
+    }
+    const hasStructural = (nodes, head) => {
+      for (const n of nodes) {
+        if (n.nodeType === 1 && !host.contains(n)
+          && ((head && n.contains(head))
+            || n.matches?.(ROOM_HISTORY_STRUCTURAL_SELECTOR)
+            || n.querySelector?.(ROOM_HISTORY_STRUCTURAL_SELECTOR))) return true
+      }
+      return false
+    }
+    const sync = () => {
+      scheduled = false
+      frame = 0
+      if (!active) return
+      const scope = scopeOf()
+      const target = scope ? findRoomHistoryAnchor(scope, host) : null
+      if (!target) {
+        if (host.isConnected) host.remove()
+        bindObserver(scope)
+        setPortal(null)
+        return
+      }
+      const { parent, before, after } = target
+      if (after !== undefined) {
+        if (host.parentElement !== parent || host.previousElementSibling !== after) parent.insertBefore(host, after.nextSibling)
+      } else if (before !== host && (host.parentElement !== parent || host.nextSibling !== before)) {
+        parent.insertBefore(host, before)
+      }
+      bindObserver(scope)
+      setPortal(prev => (prev?.host === host ? prev : { host }))
+    }
+    const schedule = () => {
+      if (scheduled) return
+      scheduled = true
+      const id = typeof requestAnimationFrame === 'function' ? requestAnimationFrame(sync) : setTimeout(sync, 0)
+      if (scheduled) frame = id
+    }
+    const observer = typeof MutationObserver === 'function' && root
+      ? new MutationObserver((records) => {
+        if (records.every(record => host.contains(record.target))) return
+        const head = headRef?.current ?? null
+        const scope = host.isConnected ? scopeOf() : null
+        if (scope && scope.contains(host)) {
+          const relevant = records.some(r => !host.contains(r.target) && (
+            r.type === 'attributes'
+            || ((r.target === scope || scope.contains(r.target))
+              && (r.target === host.parentElement || hasStructural(r.addedNodes, head) || hasStructural(r.removedNodes, head)))
+          ))
+          if (!relevant) return
+        }
+        schedule()
+      })
+      : null
+    sync()
+    return () => {
+      active = false
+      if (frame) {
+        if (typeof cancelAnimationFrame === 'function') cancelAnimationFrame(frame)
+        else clearTimeout(frame)
+      }
+      observer?.disconnect()
+      host.remove()
+      setPortal(null)
+    }
+  }, [sessionId, roomId, headRef, shown])
+  if (!shown || !portal) return null
+  const label = history.expanded === true
+    ? t('Collapse earlier group messages')
+    : t('Earlier group messages are folded · Expand ({count})', { count: history.hiddenCount })
+  return createPortal(
+    h('button', {
+      type: 'button',
+      className: 'bt-soft bt-soft-sm',
+      'aria-expanded': history.expanded === true,
+      'data-bt-room-history-toggle': '',
+      onClick: () => actions?.toggleRoomHistory?.(roomId ?? sessionId),
+    }, label),
+    portal.host,
+  )
+}
+
 function followsCleanPart(owner, parts, sessionId) {
   if (!Array.isArray(owner?.cleanParts) || !Array.isArray(parts)) return false
   const index = sessionId === owner.sessionId ? parts.length : parts.indexOf(sessionId)
   return index > 0 && owner.cleanParts.includes(parts[index - 1])
 }
 
-export function HeaderPill({ sessionId, useRoster, useSessions, useSessionStatus, useSession, useActivity, useMemoryNews, useTurnClock, useUi, useLive, useWork, useCards, useBrowserHolds, useComputer, useStore, useConversationViews, useConnection, onReconnect, selectView, actions, PendingLearning, todos, dockOwnsForegroundApprovals = false, inlineCleanHistory = false }) {
+export function HeaderPill({ sessionId, useRoster, useSessions, useSessionStatus, useSession, useActivity, useMemoryNews, useTurnClock, useUi, useLive, useWork, useCards, useBrowserHolds, useComputer, useStore, useConversationViews, useConnection, useRoomHistory, onReconnect, selectView, actions, PendingLearning, todos, dockOwnsForegroundApprovals = false, inlineCleanHistory = false }) {
   const roster = useRoster(value => value)
   const selectedView = useStore?.(state => state.view)
   const away = useConversationViews?.(views => views.some(view => view.id === selectedView && view.id !== 'chat')) === true
@@ -589,7 +737,10 @@ export function HeaderPill({ sessionId, useRoster, useSessions, useSessionStatus
       }, h(SearchIcon))
       : null,
     h(NewMessagePills, { key: sessionId, sessionId, headRef, useSessions, useUi, useTurnClock }),
-    h(ActivityIndicator, { key: `activity:${sessionId}`, sessionId, away, useRoster, useSessionStatus, useSession, useLive, useWork, actions }))
+    h(ActivityIndicator, { key: `activity:${sessionId}`, sessionId, away, useRoster, useSessionStatus, useSession, useLive, useWork, actions }),
+    room !== undefined && !away && typeof useRoomHistory === 'function' && typeof actions?.toggleRoomHistory === 'function'
+      ? h(RoomHistoryBar, { key: `room-history:${sessionId}`, sessionId, roomId: room.id, headRef, useRoomHistory, actions })
+      : null)
 }
 
 // Checks whether the scroller is currently unpinned from the bottom using DS Bot's

@@ -1,6 +1,8 @@
 // German (de) localization for DS Bot client and DSH settings namespaces.
 
 export const DE = {
+  'Earlier group messages are folded · Expand ({count})': 'Frühere Gruppennachrichten sind eingeklappt · Ausklappen ({count})',
+  'Collapse earlier group messages': 'Frühere Gruppennachrichten einklappen',
   'Image too large for {provider}. Send a smaller image or switch models.': 'Bild ist zu groß für {provider}. Sende ein kleineres Bild oder wechsle das Modell.',
   'Sign in to DeepSeek to use cloud speech recognition': 'Melde dich bei DeepSeek an, um die Cloud-Spracherkennung zu nutzen',
   'Session is busy. Try again shortly.': 'Die Sitzung ist beschäftigt. Versuche es gleich noch einmal.',

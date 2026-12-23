@@ -1,6 +1,8 @@
 // French (fr) localization for DS Bot client and DSH settings namespaces.
 
 export const FR = {
+  'Earlier group messages are folded · Expand ({count})': 'Les messages précédents du groupe sont repliés · Déplier ({count})',
+  'Collapse earlier group messages': 'Replier les messages précédents du groupe',
   'Image too large for {provider}. Send a smaller image or switch models.': 'Image trop volumineuse pour {provider}. Envoyez une image plus petite ou changez de modèle.',
   'Sign in to DeepSeek to use cloud speech recognition': 'Connectez-vous à DeepSeek pour utiliser la reconnaissance vocale cloud',
   'Session is busy. Try again shortly.': 'La session est occupée. Réessayez dans un instant.',

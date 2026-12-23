@@ -22,6 +22,7 @@ import { dshAppearanceCss } from './appearance-dsh.js'
 import { readSkinSurfaceVars, writeSkinSurfaceVars } from './skin.js'
 import { MENTION_ORIGIN, currentPart, mainViewSessionOf } from './text.js'
 import { createEarlierContinuation, jumpToMessageThroughHistory, messageJumpTarget, sessionHistoryPaging } from './message-jump.js'
+import { createRoomHistoryController, gateRoomHistory } from './room-history.js'
 import { SHELL_CSS, CONVERSATION_CSS, botOwnCss, installStyles, installLastStyles, installCompiledStyles, RETURN_TOKENS } from './styles.js'
 import { UI_CSS } from './ui/index.js'
 import { DSH_CONVERSATION_CSS, DSH_SHELL_CSS, dshThemeCss } from './styles-dsh.js'
@@ -122,6 +123,18 @@ export const inject = ['sessions', 'uiWorkspace', 'uiConversation', 'uiSession',
 
 const WINDOWS = globalThis.navigator?.userAgentData?.platform === 'Windows' || String(globalThis.navigator?.platform ?? '').startsWith('Win')
 const SuppressTakeover = () => h('span', { 'data-bt-suppress-takeover': '', hidden: true })
+const RoomAssistantCell = gateRoomHistory(AssistantCell)
+const RoomTriggerCell = gateRoomHistory(TriggerCell)
+const RoomToolCell = gateRoomHistory(ToolCell)
+const RoomTurnProcessCell = gateRoomHistory(TurnProcessCell)
+const RoomFailureCell = gateRoomHistory(FailureCell)
+const RoomAnsweredReply = gateRoomHistory(AnsweredReply)
+const RoomCellEmpty = gateRoomHistory(CellEmpty)
+const RoomProfileUpdateCell = gateRoomHistory(ProfileUpdateCell)
+const RoomUserMessageCell = gateRoomHistory(UserMessageCell)
+const RoomTurnTailCell = gateRoomHistory(TurnTailCell, 'tail')
+const RoomBtwTurnTail = gateRoomHistory(BtwTurnTail, 'tail')
+const RoomLearningTurnTail = gateRoomHistory(LearningTurnTail, 'tail')
 
 export function apply(ctx) {
   ctx.effect(() => installTitle(document), 'ds-bot: window title')
@@ -686,6 +699,22 @@ export function apply(ctx) {
     ui,
     isMounted: id => (earlierMounted.get(id) ?? 0) > 0,
   })
+  const chatTargetFor = (sessionId) => {
+    try {
+      const binding = ctx.sessions.binding?.(sessionId)
+      if (binding === undefined || binding === null) return undefined
+      return ctx.uiConversation.binding(binding).target('chat')
+    } catch {
+      return undefined
+    }
+  }
+  const roomHistoryController = createRoomHistoryController({
+    mainView,
+    sessions: ctx.sessions.list,
+    roster,
+    surface,
+    targetFor: chatTargetFor,
+  })
 
   const actions = assembleTeamActions({
     call,
@@ -726,17 +755,19 @@ export function apply(ctx) {
         if (await steerQueued(session, steerBatch) === 'failed') reportSteerError()
       },
       isAgentSession: id => isAgentSessionId(id),
-      openTeamSession: ({ id, target, fromInbox, message }) => {
+      openTeamSession: ({ target, fromInbox, message }) => {
         ui.set(state => (state.newChat || state.exchange || state.menu || state.palette || state.groupSearch || state.groupActivity || state.inbox || state.inboxTarget
           ? { ...state, newChat: null, exchange: null, menu: null, palette: null, groupSearch: null, groupActivity: null, inbox: false, inboxTarget: fromInbox ? target : null }
           : state))
         setPlain(false)
+        const jump = messageJumpTarget(target, message)
+        if (jump) roomHistoryController.expandFor(target, jump)
+        else roomHistoryController.clearPending()
         show(target)
-        const jump = messageJumpTarget(id, message)
         const seq = nav.actions.navSeq()
         cancelMessageJump?.()
         clearEarlierJump()
-        cancelMessageJump = jump && target === id
+        cancelMessageJump = jump
           ? jumpToMessageThroughHistory(document, jump, mainView, () => seq === nav.actions.navSeq(), historyPaging(target), {
             continuation: jump.group === true ? earlierContinuation(target, jump.messageId) : undefined,
             onFinished: (outcome) => {
@@ -756,6 +787,7 @@ export function apply(ctx) {
         cancelMessageJump?.()
         cancelMessageJump = null
         clearEarlierJump()
+        roomHistoryController.clearPending()
         const fromInbox = ui.getSnapshot().inbox === true
         ui.set(state => ({ ...state, newChat: null, exchange: null, menu: null, palette: null, groupSearch: null, groupActivity: null, inbox: false, inboxTarget: fromInbox ? sessionId : null, details: null, view: 'details', renaming: false, tab: null, task: null, taskDeck: null }))
         setPlain(true)
@@ -770,6 +802,7 @@ export function apply(ctx) {
           return
         }
         if (mode === 'agent') {
+          roomHistoryController.clearPending()
           ui.set(state => ({ ...state, details: null, view: 'details', task: null, taskDeck: null, settings: null, palette: null, groupSearch: null, groupActivity: null, newChat: null, inbox: false, menu: null, voice: null, exchange: null, memory: null, toast: null, goalOpen: null, goalCompose: null, approvalOpen: null }))
         }
         writeMode(mode)
@@ -948,6 +981,7 @@ export function apply(ctx) {
       // DSH-only settings shell onboarding & seat coordination.
       openHarnessOnboarding: id => settingsShell?.openOnboarding(id),
       seatAccount: on => ui.set(state => (state.accountSeated === on ? state : { ...state, accountSeated: on })),
+      toggleRoomHistory: sessionId => roomHistoryController.toggle(sessionId),
     },
   })
 
@@ -979,7 +1013,7 @@ export function apply(ctx) {
     onStop: (botId, all) => actions.computerStop(botId, all),
     onAllowForeground: botId => actions.computerAllowForeground(botId),
   }), 'ds-bot: computer bridge')
-  const face = () => ({ actions, hooks: { roster, ui, activity, work, memoryNews, registry, turnClock, live, computer, cards, heldCards, rescuedDrafts: questionDrafts.rescued, browserPages, browserTabs, browserHolds, botCompletions, surface, update, frame, sidebarPref, settingsShellHeld, pendingInteractions: sessionStatus.pendingInteractions, mergedSessionStatus: sessionStatus.source } })
+  const face = () => ({ actions, hooks: { roster, ui, activity, work, memoryNews, registry, turnClock, live, computer, cards, heldCards, rescuedDrafts: questionDrafts.rescued, browserPages, browserTabs, browserHolds, botCompletions, surface, update, frame, sidebarPref, settingsShellHeld, pendingInteractions: sessionStatus.pendingInteractions, mergedSessionStatus: sessionStatus.source, roomHistory: roomHistoryController.source } })
   // Since DSH 0.2.1-alpha.3 user text is drawn by rules and a content factory, not the
   // primitives' text projection; the user's bubble draws with either (user-message.js).
   const hostDrawsUserText = typeof ctx.uiConversation.userText?.register === 'function'
@@ -1324,28 +1358,28 @@ export function apply(ctx) {
     () => installAtMenu(),
     installHeader,
     () => shadow('conversation.chat.text-interaction', { key: 'quote', priority: BOT_PRIORITY, locale: 'messageQuotes', inject: face }, TextSelectionAction),
-    () => shadow('conversation.chat.node', { key: 'assistant-step', priority: BOT_PRIORITY, locale: 'chat', inject: assistantFace }, AssistantCell),
-    () => shadow('conversation.chat.node', { key: 'turn-trigger', priority: BOT_PRIORITY, locale: 'chat', inject: face }, TriggerCell),
-    () => shadow('conversation.chat.node', { key: 'tool-call', priority: BOT_PRIORITY, locale: 'chat', inject: face }, ToolCell),
-    () => shadow('conversation.chat.node', { key: 'turn-process', priority: BOT_PRIORITY, locale: 'chat', inject: face }, TurnProcessCell),
+    () => shadow('conversation.chat.node', { key: 'assistant-step', priority: BOT_PRIORITY, locale: 'chat', inject: assistantFace }, RoomAssistantCell),
+    () => shadow('conversation.chat.node', { key: 'turn-trigger', priority: BOT_PRIORITY, locale: 'chat', inject: face }, RoomTriggerCell),
+    () => shadow('conversation.chat.node', { key: 'tool-call', priority: BOT_PRIORITY, locale: 'chat', inject: face }, RoomToolCell),
+    () => shadow('conversation.chat.node', { key: 'turn-process', priority: BOT_PRIORITY, locale: 'chat', inject: face }, RoomTurnProcessCell),
     // A failed turn shows what the user can do about it instead of the provider's raw text.
-    () => shadow('conversation.chat.node', { key: 'turn-error', priority: BOT_PRIORITY, locale: 'chat', inject: face }, FailureCell),
+    () => shadow('conversation.chat.node', { key: 'turn-error', priority: BOT_PRIORITY, locale: 'chat', inject: face }, RoomFailureCell),
     // DSH's own turn tail stays, so what other plugins add there shows, such as the
     // cards of the files a turn delivered; its copy and branch row is hidden.
-    () => shadow('conversation.chat.turnTail', { id: 'bot-turn-separators', order: 1000, inject: face }, TurnTailCell),
+    () => shadow('conversation.chat.turnTail', { id: 'bot-turn-separators', order: 1000, inject: face }, RoomTurnTailCell),
     // A side question is not a transcript row. After its snapshot turn closes it
     // sits on that turn's tail, ahead of the time separator.
-    () => shadow('conversation.chat.turnTail', { id: 'bot-btw', order: 800, priority: BOT_PRIORITY, inject: face }, BtwTurnTail),
-    () => shadow('conversation.chat.turnTail', { id: 'bot-learning', order: 850, priority: BOT_PRIORITY, inject: face }, LearningTurnTail),
+    () => shadow('conversation.chat.turnTail', { id: 'bot-btw', order: 800, priority: BOT_PRIORITY, inject: face }, RoomBtwTurnTail),
+    () => shadow('conversation.chat.turnTail', { id: 'bot-learning', order: 850, priority: BOT_PRIORITY, inject: face }, RoomLearningTurnTail),
     // The cards of the files a turn delivered get a Save action beside DSH's own
     // actions, so a phone browser can put the file on the device.
     () => ctx.slots.inject('deliverables.file.actions', () => ctx.slots.register({ name: 'deliverables.file.actions', id: 'bot-file-save', locale: 'chat' }, SaveFileAction)),
     // A Bot condenses its conversation without telling anyone; the chat keeps showing
     // every message.
-    () => shadow('conversation.chat.node', { key: 'question-reply', priority: BOT_PRIORITY, locale: 'chat' }, AnsweredReply),
-    () => shadow('conversation.chat.node', { key: 'compaction', priority: BOT_PRIORITY, locale: 'chat' }, CellEmpty),
+    () => shadow('conversation.chat.node', { key: 'question-reply', priority: BOT_PRIORITY, locale: 'chat', inject: face }, RoomAnsweredReply),
+    () => shadow('conversation.chat.node', { key: 'compaction', priority: BOT_PRIORITY, locale: 'chat', inject: face }, RoomCellEmpty),
     // A profile update is a chat event even when it arrives as a non-waking note.
-    () => shadow('conversation.chat.node', { key: 'context', priority: BOT_PRIORITY, locale: 'chat' }, ProfileUpdateCell),
+    () => shadow('conversation.chat.node', { key: 'context', priority: BOT_PRIORITY, locale: 'chat', inject: face }, RoomProfileUpdateCell),
     ...DEEP_VIEW_FENCE_LANGUAGES.map(fenceLang => () => ctx.slots.inject('conversation.chat.markdown.fence', () => ctx.slots.register({
       name: 'conversation.chat.markdown.fence',
       id: 'ds-bot-deep-view',
@@ -1384,7 +1418,7 @@ export function apply(ctx) {
       return h(DeepViewHtmlFence, { ...props, t: fenceT })
     }))),
     ...(canDrawUserMessages(hostDrawsUserText) ? [() => installUserBubble(ctx.slots, () => {
-      const offs = ['user', 'steering'].map(key => shadow('conversation.chat.node', { key, priority: BOT_PRIORITY, locale: 'chat', inject: face }, UserMessageCell))
+      const offs = ['user', 'steering'].map(key => shadow('conversation.chat.node', { key, priority: BOT_PRIORITY, locale: 'chat', inject: face }, RoomUserMessageCell))
       return () => { for (const off of offs) off() }
     })] : []),
     // DSH 0.2.2-rc.1 draws user text by rules, and its file rule cuts "@新 Bot" at the
@@ -1605,6 +1639,8 @@ export function apply(ctx) {
       offSurface()
     }
   }, 'ds-bot: mouse navigation history')
+
+  ctx.effect(() => roomHistoryController.start(), 'ds-bot: room history')
 
   ctx.effect(() => {
     const offPluginSurface = watchPluginSurface(surface, call, error => actions.reportError(error, 'surface'))
