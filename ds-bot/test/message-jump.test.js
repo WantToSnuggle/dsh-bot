@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
 import { runInNewContext } from 'node:vm'
-import { cancelJumpToMountedMessage, createEarlierContinuation, findMessageRow, hasInlineEarlierParts, jumpToMountedMessage, jumpToMessageThroughHistory, messageAnchor, messageJumpTarget, sessionHistoryPaging } from '../src/client/message-jump.js'
+import { cancelJumpToMountedMessage, createEarlierContinuation, findMessageRow, hasInlineEarlierParts, jumpToMountedMessage, jumpToMessageThroughHistory, messageAnchor, messageJumpTarget, registerGroupReplyTarget, revealGroupReplyTarget, sessionHistoryPaging } from '../src/client/message-jump.js'
 import { teamActions } from '../src/client/team-core/actions.js'
 import { stackReplies } from '../src/shared/group-replies.js'
 import { loadClientBundle, makeStatefulReact } from './stateful-react.js'
@@ -105,6 +105,43 @@ test('stackReplies collects all roomSeqs across stacked posts from the same Bot'
   assert.deepEqual(stacked[1].roomSeqs, [13])
 })
 
+
+test('lazy group reply targets reveal only the matching range and honor to/session bounds', async () => {
+  const calls = []
+  const add = (entry) => registerGroupReplyTarget({
+    ...entry,
+    activate: () => {
+      calls.push(entry.from === 10 ? 'closed' : entry.from === 20 ? 'latest' : 'part')
+      return Promise.resolve()
+    },
+  })
+  const offs = [
+    add({ sessionId: 'room-1', from: 10, to: 12 }),
+    add({ sessionId: 'room-1', from: 20 }),
+    add({ sessionId: 'room-p1', from: 5 }),
+  ]
+  try {
+    const target = (messageId, sessionIds) => messageJumpTarget('room-1', {
+      group: true,
+      role: 'response',
+      messageId,
+      ...(sessionIds ? { sessionIds } : {}),
+    })
+    assert.equal(await revealGroupReplyTarget(target('line:13')), null)
+    assert.deepEqual(calls, [])
+    await revealGroupReplyTarget(target('line:11'))
+    assert.deepEqual(calls, ['closed'])
+    await revealGroupReplyTarget(target('line:25'))
+    assert.deepEqual(calls, ['closed', 'latest'])
+    await revealGroupReplyTarget(target('line:6', ['room-1', 'room-p1']))
+    assert.deepEqual(calls, ['closed', 'latest', 'part'])
+    for (const off of offs) off()
+    assert.equal(await revealGroupReplyTarget(target('line:25')), null)
+    assert.deepEqual(calls, ['closed', 'latest', 'part'])
+  } finally {
+    for (const off of offs) off()
+  }
+})
 
 test('jumpToMountedMessage cancels a prior jump and its cancel stops later DOM queries', (t) => {
   const origSetTimeout = globalThis.setTimeout

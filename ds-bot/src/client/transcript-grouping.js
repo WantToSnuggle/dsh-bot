@@ -8,6 +8,7 @@ import { goalEventText } from './goal-model.js'
 import { t } from './i18n.js'
 import { ChevronDownIcon, GoalIcon, MemoryIcon } from './icons.js'
 import { BotMark, toolState } from './mark.js'
+import { registerGroupReplyTarget } from './message-jump.js'
 import { lruGet, lruSet } from './memo.js'
 import { postReactionIdentity } from './reaction-key.js'
 import { contentText, isScheduleChangeText, toolArgs, toolName } from './text.js'
@@ -450,7 +451,7 @@ function useGroupReplyNear() {
       unsubscribe?.()
     }
   }, [near])
-  return [ref, near]
+  return [ref, near, setNear]
 }
 
 // One poller per (actions, room) while any unsettled relay row is mounted: the room's
@@ -557,7 +558,16 @@ export function GroupReplies({ sessionId, callId, done, content, roster, actions
   const [recovered, setRecovered] = useState(null)
   const rowsKey = range === undefined ? undefined : `${sessionId}:${range.from}:${range.to ?? ''}:${range.anchor ?? ''}`
   const [view, setView] = useState(() => (rowsKey === undefined ? null : lruGet(settledRows, rowsKey) ?? null))
-  const [viewportRef, near] = useGroupReplyNear()
+  const [viewportRef, near, setNear] = useGroupReplyNear()
+  const revealWaiters = useRef(null)
+  if (revealWaiters.current === null) revealWaiters.current = new Set()
+  const settleRevealWaiters = () => {
+    const waiters = revealWaiters.current
+    if (waiters.size === 0) return
+    const pending = [...waiters]
+    waiters.clear()
+    for (const resolve of pending) resolve()
+  }
   const quiet = near && view?.open === true && view.active !== true
   const quietRevision = useRoster?.(value => (quiet ? value.revision : undefined))
   const quietKey = quiet ? (quietRevision ?? roster.revision) : undefined
@@ -582,6 +592,27 @@ export function GroupReplies({ sessionId, callId, done, content, roster, actions
     })
     return () => { stop = true }
   }, [sessionId, preview, near])
+  useLayoutEffect(() => {
+    if (range === undefined) return undefined
+    return registerGroupReplyTarget({
+      sessionId,
+      from: range.from,
+      to: range.to,
+      anchor: range.anchor,
+      activate: () => {
+        if (near && view !== null) return Promise.resolve()
+        return new Promise((resolve) => {
+          revealWaiters.current.add(resolve)
+          if (!near) setNear(true)
+        })
+      },
+    })
+  }, [sessionId, range?.from, range?.to, range?.anchor, near, view])
+  useEffect(() => {
+    if (!near || range === undefined || view === null) return
+    settleRevealWaiters()
+  }, [near, range?.from, range?.to, range?.anchor, view])
+  useEffect(() => () => settleRevealWaiters(), [])
   useEffect(() => {
     if (!near || rowsKey === undefined) return undefined
     const known = lruGet(settledRows, rowsKey)

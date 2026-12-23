@@ -43550,6 +43550,46 @@ var HIGHLIGHT_MS = 1800;
 var RECENTER_FALLBACK_MS = 120;
 var HIGHLIGHT_CLASS = "bt-message-jump";
 var hasMessageId = (target) => typeof target?.messageId === "string" && target.messageId !== "";
+var LAZY_TARGET_ID = /^line:(\d+)$/;
+var lazyGroupReplyTargets = /* @__PURE__ */ new Set();
+function registerGroupReplyTarget(entry) {
+  if (!entry || typeof entry.activate !== "function" || typeof entry.sessionId !== "string" || !Number.isInteger(entry.from)) return () => {
+  };
+  lazyGroupReplyTargets.add(entry);
+  return () => {
+    lazyGroupReplyTargets.delete(entry);
+  };
+}
+function revealGroupReplyTarget(target) {
+  const match = typeof target?.messageId === "string" ? LAZY_TARGET_ID.exec(target.messageId) : null;
+  if (!match) return null;
+  const seq = Number(match[1]);
+  if (!Number.isSafeInteger(seq)) return null;
+  const allowedSessions = Array.isArray(target.sessionIds) && target.sessionIds.length > 0 ? /* @__PURE__ */ new Set([target.sessionId, ...target.sessionIds]) : /* @__PURE__ */ new Set([target.sessionId]);
+  let latestFrom = -Infinity;
+  let matches2 = [];
+  for (const entry of lazyGroupReplyTargets) {
+    if (!allowedSessions.has(entry.sessionId)) continue;
+    if (seq < entry.from) continue;
+    if (Number.isInteger(entry.to) && seq > entry.to) continue;
+    if (entry.from > latestFrom) {
+      latestFrom = entry.from;
+      matches2 = [entry];
+    } else if (entry.from === latestFrom) {
+      matches2.push(entry);
+    }
+  }
+  if (matches2.length === 0) return null;
+  const pending = [];
+  for (const entry of matches2) {
+    try {
+      const result = entry.activate();
+      if (result !== void 0) pending.push(result);
+    } catch {
+    }
+  }
+  return pending.length === 0 ? Promise.resolve() : Promise.all(pending.map((result) => Promise.resolve(result))).then(() => void 0);
+}
 var messageJumpTarget = (sessionId, target) => (Number.isInteger(target?.turn) || hasMessageId(target)) && !(target.group && target.synthetic && !hasMessageId(target)) ? {
   sessionId,
   ...Array.isArray(target?.sessionIds) && target.sessionIds.length > 0 ? { sessionIds: target.sessionIds } : {},
@@ -43733,6 +43773,7 @@ function jumpToMessageThroughHistory(root, target, currentSession, isCurrent, pa
   maxDurationMs = 45e3,
   notReadyTimeoutMs = 5e3,
   continuationMountTimeoutMs = 1500,
+  revealTimeoutMs = 1e4,
   continuation,
   onFinished
 } = {}) {
@@ -43750,6 +43791,9 @@ function jumpToMessageThroughHistory(root, target, currentSession, isCurrent, pa
   let continuationStarted = false;
   let continuationStartedAt = 0;
   let continuationStopped = false;
+  let revealStarted = false;
+  let revealDone = false;
+  let revealAt = 0;
   const stopContinuation = () => {
     if (!continuationStarted || continuationStopped) return;
     continuationStopped = true;
@@ -43780,6 +43824,7 @@ function jumpToMessageThroughHistory(root, target, currentSession, isCurrent, pa
       finish();
       return;
     }
+    const now3 = Date.now();
     if (currentSession() === target.sessionId) {
       const row = findMessageRow(root, target);
       if (row) {
@@ -43788,8 +43833,26 @@ function jumpToMessageThroughHistory(root, target, currentSession, isCurrent, pa
         finish();
         return;
       }
+      if (!revealStarted) {
+        const pending = revealGroupReplyTarget(target);
+        if (pending) {
+          revealStarted = true;
+          revealAt = now3;
+          Promise.resolve(pending).then(
+            () => {
+              revealDone = true;
+            },
+            () => {
+              revealDone = true;
+            }
+          );
+        }
+      }
+      if (revealStarted && !revealDone && now3 - revealAt < revealTimeoutMs) {
+        timer3 = setTimeout(tick, 50);
+        return;
+      }
     }
-    const now3 = Date.now();
     if (now3 - started < settleMs) {
       timer3 = setTimeout(tick, 50);
       return;
@@ -80407,7 +80470,7 @@ function useGroupReplyNear() {
       unsubscribe?.();
     };
   }, [near]);
-  return [ref, near];
+  return [ref, near, setNear];
 }
 var roomProgressPolls = /* @__PURE__ */ new WeakMap();
 function startRoomProgressPoll(actions, sessionId, poll) {
@@ -80516,7 +80579,16 @@ function GroupReplies({ sessionId, callId, done, content, roster, actions, useRo
   const [recovered, setRecovered] = (0, import_react62.useState)(null);
   const rowsKey = range === void 0 ? void 0 : `${sessionId}:${range.from}:${range.to ?? ""}:${range.anchor ?? ""}`;
   const [view, setView] = (0, import_react62.useState)(() => rowsKey === void 0 ? null : lruGet(settledRows, rowsKey) ?? null);
-  const [viewportRef, near] = useGroupReplyNear();
+  const [viewportRef, near, setNear] = useGroupReplyNear();
+  const revealWaiters = (0, import_react62.useRef)(null);
+  if (revealWaiters.current === null) revealWaiters.current = /* @__PURE__ */ new Set();
+  const settleRevealWaiters = () => {
+    const waiters = revealWaiters.current;
+    if (waiters.size === 0) return;
+    const pending2 = [...waiters];
+    waiters.clear();
+    for (const resolve2 of pending2) resolve2();
+  };
   const quiet2 = near && view?.open === true && view.active !== true;
   const quietRevision = useRoster?.((value) => quiet2 ? value.revision : void 0);
   const quietKey = quiet2 ? quietRevision ?? roster.revision : void 0;
@@ -80549,6 +80621,27 @@ function GroupReplies({ sessionId, callId, done, content, roster, actions, useRo
       stop = true;
     };
   }, [sessionId, preview, near]);
+  (0, import_react62.useLayoutEffect)(() => {
+    if (range === void 0) return void 0;
+    return registerGroupReplyTarget({
+      sessionId,
+      from: range.from,
+      to: range.to,
+      anchor: range.anchor,
+      activate: () => {
+        if (near && view !== null) return Promise.resolve();
+        return new Promise((resolve2) => {
+          revealWaiters.current.add(resolve2);
+          if (!near) setNear(true);
+        });
+      }
+    });
+  }, [sessionId, range?.from, range?.to, range?.anchor, near, view]);
+  (0, import_react62.useEffect)(() => {
+    if (!near || range === void 0 || view === null) return;
+    settleRevealWaiters();
+  }, [near, range?.from, range?.to, range?.anchor, view]);
+  (0, import_react62.useEffect)(() => () => settleRevealWaiters(), []);
   (0, import_react62.useEffect)(() => {
     if (!near || rowsKey === void 0) return void 0;
     const known = lruGet(settledRows, rowsKey);

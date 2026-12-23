@@ -6,6 +6,49 @@ const HIGHLIGHT_CLASS = 'bt-message-jump'
 
 const hasMessageId = target => typeof target?.messageId === 'string' && target.messageId !== ''
 
+const LAZY_TARGET_ID = /^line:(\d+)$/
+const lazyGroupReplyTargets = new Set()
+
+export function registerGroupReplyTarget(entry) {
+  if (!entry || typeof entry.activate !== 'function' || typeof entry.sessionId !== 'string' || !Number.isInteger(entry.from)) return () => {}
+  lazyGroupReplyTargets.add(entry)
+  return () => { lazyGroupReplyTargets.delete(entry) }
+}
+
+// A lazy GroupReplies range owns every line from its start up to the next anchor,
+// so the highest matching start below the target is the round that can contain it.
+export function revealGroupReplyTarget(target) {
+  const match = typeof target?.messageId === 'string' ? LAZY_TARGET_ID.exec(target.messageId) : null
+  if (!match) return null
+  const seq = Number(match[1])
+  if (!Number.isSafeInteger(seq)) return null
+  const allowedSessions = Array.isArray(target.sessionIds) && target.sessionIds.length > 0
+    ? new Set([target.sessionId, ...target.sessionIds])
+    : new Set([target.sessionId])
+  let latestFrom = -Infinity
+  let matches = []
+  for (const entry of lazyGroupReplyTargets) {
+    if (!allowedSessions.has(entry.sessionId)) continue
+    if (seq < entry.from) continue
+    if (Number.isInteger(entry.to) && seq > entry.to) continue
+    if (entry.from > latestFrom) {
+      latestFrom = entry.from
+      matches = [entry]
+    } else if (entry.from === latestFrom) {
+      matches.push(entry)
+    }
+  }
+  if (matches.length === 0) return null
+  const pending = []
+  for (const entry of matches) {
+    try {
+      const result = entry.activate()
+      if (result !== undefined) pending.push(result)
+    } catch { /* a lazy row that cannot wake falls back to the mounted DOM poll */ }
+  }
+  return pending.length === 0 ? Promise.resolve() : Promise.all(pending.map(result => Promise.resolve(result))).then(() => undefined)
+}
+
 export const messageJumpTarget = (sessionId, target) => (Number.isInteger(target?.turn) || hasMessageId(target))
   && !(target.group && target.synthetic && !hasMessageId(target))
   ? {
@@ -259,6 +302,7 @@ export function jumpToMessageThroughHistory(root, target, currentSession, isCurr
   maxDurationMs = 45_000,
   notReadyTimeoutMs = 5000,
   continuationMountTimeoutMs = 1500,
+  revealTimeoutMs = 10_000,
   continuation,
   onFinished,
 } = {}) {
@@ -276,6 +320,9 @@ export function jumpToMessageThroughHistory(root, target, currentSession, isCurr
   let continuationStarted = false
   let continuationStartedAt = 0
   let continuationStopped = false
+  let revealStarted = false
+  let revealDone = false
+  let revealAt = 0
   const stopContinuation = () => {
     if (!continuationStarted || continuationStopped) return
     continuationStopped = true
@@ -300,6 +347,7 @@ export function jumpToMessageThroughHistory(root, target, currentSession, isCurr
   const tick = () => {
     if (cancelled || finished) return
     if (!isCurrent()) { finish(); return }
+    const now = Date.now()
     // Poll the mounted DOM; a hit ends the jump however deep the history had to go.
     if (currentSession() === target.sessionId) {
       const row = findMessageRow(root, target)
@@ -309,8 +357,24 @@ export function jumpToMessageThroughHistory(root, target, currentSession, isCurr
         finish()
         return
       }
+      if (!revealStarted) {
+        const pending = revealGroupReplyTarget(target)
+        if (pending) {
+          revealStarted = true
+          revealAt = now
+          Promise.resolve(pending).then(
+            () => { revealDone = true },
+            () => { revealDone = true },
+          )
+        }
+      }
+      // An offscreen lazy round has to wake and fetch its rows before the mounted
+      // poll or the history paging verdict may decide the target is missing.
+      if (revealStarted && !revealDone && now - revealAt < revealTimeoutMs) {
+        timer = setTimeout(tick, 50)
+        return
+      }
     }
-    const now = Date.now()
     if (now - started < settleMs) { timer = setTimeout(tick, 50); return }
     // No paging on this surface: the plain poll window applies, then the failure is told.
     if (paging == null) {
