@@ -332,6 +332,49 @@ test('a cached closed range renders when near without refetching after remount',
   mounted.unmount()
 })
 
+test('settled relay call with an active round keeps replies full until the round finishes', async () => {
+  const { api, mount, observers, timers } = await loadGroupReplies({ defaultRect: FAR_RECT })
+  api.settledRows.clear()
+  const parts = makeParts()
+  let active = true
+  let rowsCalls = 0
+  const actions = {
+    roomProgress: async () => { throw new Error('settled relay row polls group rows, not room progress') },
+    groupRows: async () => {
+      rowsCalls += 1
+      return {
+        rows: [{ botId: 'writer', text: 'Summary\n\nFull detail', summary: 'Summary', roomSeq: 5 }],
+        open: true,
+        active,
+      }
+    },
+  }
+  const mounted = mount(api.GroupReplies, props(parts, {
+    content: [{ type: 'text', text: JSON.stringify({ from: 10, anchor: 'round-a' }) }],
+    actions,
+  }))
+  await flush()
+  const placeholder = find(mounted.tree, node => node.props?.className === 'bt-group-replies-placeholder')
+  assert.ok(placeholder)
+  observers.at(-1).emit(placeholder.props.ref.current, true)
+  await flush()
+  assert.equal(rowsCalls, 1)
+  const liveMessage = () => find(mounted.tree, item => item.type === parts.GroupMessage)
+  assert.equal(liveMessage().props.summaries, undefined, 'an active round shows the full reply while a member is still answering')
+
+  active = false
+  const pending = [...timers.entries()].at(-1)
+  assert.ok(pending, 'the open round keeps polling for its finish')
+  timers.delete(pending[0])
+  await pending[1].fn()
+  await flush()
+  assert.equal(rowsCalls, 2)
+  assert.deepEqual(Array.from(liveMessage().props.summaries), ['Summary'], 'the finished round collapses to its summary')
+  assert.deepEqual(Array.from(liveMessage().props.texts), ['Summary\n\nFull detail'])
+  mounted.unmount()
+  assert.equal(timers.size, 0)
+})
+
 test('offscreen unsettled and legacy-preview rows defer their subscriptions until near', async () => {
   const { api, mount, observers, timers } = await loadGroupReplies({ defaultRect: FAR_RECT })
   api.settledRows.clear()

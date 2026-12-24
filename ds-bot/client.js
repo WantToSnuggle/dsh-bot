@@ -82779,6 +82779,7 @@ function GroupReplies({ sessionId, callId, done, content, roster, actions, useRo
   const stacked = stackReplies(replies);
   const compacted = compactGroupReplies(stacked);
   const latestRound = range === void 0 || view?.open === true;
+  const roundLive = range !== void 0 && view?.active === true;
   let lastPausedIndex = -1;
   if (latestRound) {
     for (let at3 = compacted.length - 1; at3 >= 0; at3 -= 1) {
@@ -82839,7 +82840,7 @@ function GroupReplies({ sessionId, callId, done, content, roster, actions, useRo
         messageId: postMessageId,
         time
       });
-      return (0, import_react64.createElement)(GroupMessage2, { key: `${reply.botId}-${index}`, bot, texts: texts2, summaries: done ? summaries : void 0, files, openFile, room: room2, sessionId, roster, actions, msgKey: reactionId?.key, legacyMsgKeys: reactionId?.legacy, anchorSessionId: sessionId, messageId: postMessageId, messageIds: postMessageIds, useUi, time, duration, claims, changes, mentionRefsByText, mentionTimesByText });
+      return (0, import_react64.createElement)(GroupMessage2, { key: `${reply.botId}-${index}`, bot, texts: texts2, summaries: done && !roundLive ? summaries : void 0, files, openFile, room: room2, sessionId, roster, actions, msgKey: reactionId?.key, legacyMsgKeys: reactionId?.legacy, anchorSessionId: sessionId, messageId: postMessageId, messageIds: postMessageIds, useUi, time, duration, claims, changes, mentionRefsByText, mentionTimesByText });
     }),
     pending.map((id, at3) => {
       const bot = roster.byId[id];

@@ -689,6 +689,9 @@ export function GroupReplies({ sessionId, callId, done, content, roster, actions
   const stacked = stackReplies(replies)
   const compacted = compactGroupReplies(stacked)
   const latestRound = range === undefined || view?.open === true
+  // A group_relay call settles as soon as it hands the round off, while members are
+  // still answering. Keep the whole reply visible until the open round itself stops.
+  const roundLive = range !== undefined && view?.active === true
   let lastPausedIndex = -1
   if (latestRound) {
     for (let at = compacted.length - 1; at >= 0; at -= 1) {
@@ -737,7 +740,7 @@ export function GroupReplies({ sessionId, callId, done, content, roster, actions
         messageId: postMessageId,
         time,
       })
-      return h(GroupMessage, { key: `${reply.botId}-${index}`, bot, texts, summaries: done ? summaries : undefined, files, openFile, room, sessionId, roster, actions, msgKey: reactionId?.key, legacyMsgKeys: reactionId?.legacy, anchorSessionId: sessionId, messageId: postMessageId, messageIds: postMessageIds, useUi, time, duration, claims, changes, mentionRefsByText, mentionTimesByText })
+      return h(GroupMessage, { key: `${reply.botId}-${index}`, bot, texts, summaries: done && !roundLive ? summaries : undefined, files, openFile, room, sessionId, roster, actions, msgKey: reactionId?.key, legacyMsgKeys: reactionId?.legacy, anchorSessionId: sessionId, messageId: postMessageId, messageIds: postMessageIds, useUi, time, duration, claims, changes, mentionRefsByText, mentionTimesByText })
     }),
     pending.map((id, at) => {
       const bot = roster.byId[id]
