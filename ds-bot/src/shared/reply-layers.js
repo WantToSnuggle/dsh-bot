@@ -7,6 +7,74 @@ const SUMMARY_CLOSE = /<\/summary>/i
 const DETAIL_OPEN = /^\s*<detail>/i
 const DETAIL_CLOSE = /<\/detail>/gi
 
+function findClosingBackticks(line, from, len) {
+  for (let i = from; i < line.length;) {
+    if (line[i] !== '`') { i += 1; continue }
+    let run = 1
+    while (line[i + run] === '`') run += 1
+    if (run === len) return i
+    i += run
+  }
+  return -1
+}
+
+// Replace inline code spans with spaces without moving any character, so tags inside code are
+// ignored while text offsets stay usable.
+function maskInlineCode(line) {
+  if (!line.includes('`')) return line
+  const chars = line.split('')
+  for (let i = 0; i < line.length;) {
+    if (line[i] !== '`') { i += 1; continue }
+    let run = 1
+    while (line[i + run] === '`') run += 1
+    const close = findClosingBackticks(line, i + run, run)
+    if (close === -1) { i += run; continue }
+    for (let j = i; j < close + run; j += 1) chars[j] = ' '
+    i = close + run
+  }
+  return chars.join('')
+}
+
+// The last closing tag outside fenced code, blockquotes and inline code ends the detail.
+function lastDetailClose(body) {
+  let last = -1
+  let fence = null
+  let offset = 0
+  for (const line of body.split('\n')) {
+    const trimmed = line.trimStart()
+    if (fence !== null) {
+      const close = new RegExp(`^(${fence.char}{${fence.len},})(.*)$`).exec(trimmed)
+      const tail = close === null ? null : close[2].trim()
+      if (tail === '' || (tail !== null && /^<\/detail>/i.test(tail))) {
+        fence = null
+        if (tail !== '') {
+          const restStart = line.length - trimmed.length + close[1].length
+          const masked = maskInlineCode(line.slice(restStart))
+          DETAIL_CLOSE.lastIndex = 0
+          for (let match = DETAIL_CLOSE.exec(masked); match !== null; match = DETAIL_CLOSE.exec(masked)) {
+            last = offset + restStart + match.index
+          }
+        }
+      }
+    } else if (/^\s{0,3}>/.test(line)) {
+      // Quoted material is context, never a live closing tag.
+    } else {
+      const open = /^(`{3,}|~{3,})/.exec(trimmed)
+      if (open !== null) {
+        fence = { char: open[1][0], len: open[1].length }
+      } else {
+        const masked = maskInlineCode(line)
+        DETAIL_CLOSE.lastIndex = 0
+        for (let match = DETAIL_CLOSE.exec(masked); match !== null; match = DETAIL_CLOSE.exec(masked)) {
+          last = offset + match.index
+        }
+      }
+    }
+    offset += line.length + 1
+  }
+  return last
+}
+
 // Parses `<summary>…</summary>` followed by `<detail>…</detail>` at the very start of a reply.
 // Returns null for anything else so ordinary text (and old messages) stays untouched.
 export function splitLayeredReply(raw) {
@@ -23,37 +91,81 @@ export function splitLayeredReply(raw) {
   const detailOpen = DETAIL_OPEN.exec(rest)
   if (detailOpen === null) return null
   const body = rest.slice(detailOpen[0].length)
-  // The last closing tag ends the detail, so a code sample quoting `</detail>` never cuts the
-  // reply short. Text after it is still kept, and a reply cut off mid-stream keeps what is there.
-  let end = body.length
-  for (let match = DETAIL_CLOSE.exec(body); match !== null; match = DETAIL_CLOSE.exec(body)) {
-    end = match.index
-  }
-  DETAIL_CLOSE.lastIndex = 0
-  const closed = end !== body.length
-  const detail = `${body.slice(0, end)}${closed ? body.slice(end).replace(/^<\/detail>/i, '') : ''}`.trim()
+  // A code sample quoting `</detail>` never cuts the reply short. Text after the closing tag is
+  // still kept, and a reply cut off mid-stream keeps what is there.
+  const end = lastDetailClose(body)
+  const detail = (end === -1 ? body : `${body.slice(0, end)}${body.slice(end + 9)}`).trim()
   if (detail === '') return null
   return { summary, detail, text: `${summary}\n\n${detail}` }
 }
 
 // Replies that ask something of the user stay plain: they are the user's to act on.
 const BLOCKER_LEAD = /^[\s>*#-]*(?:❌|⚠|🚫|⛔|🛑|(?:[A-Za-z\u4e00-\u9fff-]{1,12}[\s:：]*)?(?:failed\b|failure\b|error\b|blocked\b|blocker\b|stuck\b|cannot\b|can't\b|unable\b|失败|报错|出错|错误|阻塞|卡住|无法|未能))/i
-const ASKS_USER = /(?:需要|请|待|等待|等)\s*(?:你|您)|需要(?:审批|确认|决策|决定|选择|回复|提供|补充|协助)|等待?审批|待审批|审批中|待(?:你|您)|请(?:确认|决定|选择|回复|提供|补充|批准|授权)|on your side|needs? (?:your|user|approval|decision|confirmation|input|action|review)|waiting for (?:you|the user|your)|awaiting (?:your|user)|please (?:confirm|decide|choose|reply|provide|approve)|your (?:approval|decision|confirmation|input|action)/i
+const BLOCKER_EMOJI = /^[\s>*#-]*(?:❌|⚠|🚫|⛔|🛑)/
+const DETAIL_BLOCKER_LEAD = /^[\s>*#-]*(?:❌|⚠|🚫|⛔|🛑|(?:[A-Za-z0-9_.\u4e00-\u9fff-]{1,12}[\s:：]*){0,3}(?:失败|报错|出错|错误|异常|阻塞|卡住)(?=$|[\s:：,，.。;；!！?？—–-]|了)|(?:[A-Za-z0-9_.-]{1,12}[\s:：]*)?(?:无法|未能|不能)(?=$|[\s,，.。;；:：!！?？]|继续|启动|连接|访问|完成|处理|执行|运行|打开|读取|写入|保存|部署|构建|安装|登录|提交|获取|加载|解析|确认|保证|通过|编译|发布|回滚|恢复|找到|定位|使用|工作|进行|生效|满足|跳过|推进|验证|修复)|(?:[A-Za-z0-9_.-]+\s+){0,3}(?:failed|blocked|blocker|stuck|unable|cannot|can't)\b|\b\d+\s+(?:errors?|failures?)\b|(?:error|errors?|failure|failures?|blocker)\s*[:：\-–—])/i
+const NO_FAILURE = /(?:\b(?:0|zero|no)\b\s*(?:failed|failures?|errors?|blocked)|(?:failed|failures?|errors?)\b\s*[:：=]?\s*(?:0|none|n\/a)\b|(?:error|errors?|failure|failures?)\s*[:：=]\s*(?:none|n\/a)\b|(?:0|零|无|没有|未发现|未见)\s*(?:个|项|条)?\s*(?:失败|报错|出错|错误|异常|阻塞|卡住)|没有[^。\n]{0,8}(?:失败|报错|出错|错误|异常|阻塞|卡住)|(?:失败|报错|出错|错误|异常|阻塞|卡住)\s*(?:项|数|数量)?\s*[:：=]?\s*(?:0|无|没有|零|none|n\/a)(?=$|[\s，,。；;!！]))/i
+const RESOLVED_RECAP = /已(?:经)?(?:修复|解决|恢复|处理|修正|改为|改用|替换|迁移|通过|补充|定位|排查|绕开|规避)|修复了|解决了|现已(?:修复|解决|恢复|正常|通过)|(?:修复|解决|处理|重试|之后|随后|最终|后来|再)(?:后|时)?(?:通过|成功|正常|恢复)|\b(?:fixed|resolved|repaired|addressed|now (?:passes|works|succeeds)|no longer (?:fails|errors|blocks))\b/i
+const HISTORICAL_LEAD = /^(?:之前|此前|以前|曾经|旧版(?:本)?|历史|上次|原来|原先|原本|previously\b|earlier\b|historically\b|last time\b|old version\b)/i
+const CURRENT_CONTRAST = /(?:但|但是|不过|可是|然而|仍然?|依然|依旧)|(?:^|[\s，,。；;])(?:也|还)\s*(?:无法|失败|报错|出错|错误|阻塞|卡住|不能|未能)|(?:现在|目前|当前|如今)[^。；;\n]{0,10}(?:无法|失败|报错|出错|错误|阻塞|卡住|不能|未能|仍)|\b(?:but|however|still)\b/i
+const HYPOTHETICAL_LEAD = /^(?:如果|若|假如|假使|一旦|当|when\b|if\b)/i
+const CLAUSE_SPLIT = /[，,；;。！!]+/
+const CONJUNCTION_LEAD = /^[\s>*#-]*(?:但|但是|不过|可是|然而)\s*[,，]?\s*/i
+const ASKS_USER = /(?:需要|请|待|等待|等)\s*(?:你|您)|(?:需要|需|待|等待)\s*(?:用户|你|您)\s*(?:处理|介入|操作|协助|决定|确认|选择|回复|提供|批准|授权|查看|注意|参与|跟进)|需要(?:审批|确认|决策|决定|选择|回复|提供|补充|协助)|等待?审批|待审批|审批中|待(?:用户|你|您)|请(?:确认|决定|选择|回复|提供|补充|批准|授权)|on your side|needs? (?:the )?(?:user|your|approval|decision|confirmation|input|action|review)|waiting for (?:you|the user|your)|awaiting (?:your|user)|please (?:confirm|decide|choose|reply|provide|approve)|your (?:approval|decision|confirmation|input|action)/i
+const QUESTION_TAIL = /[?？]\s*$/
+const QUESTION_CUE = /\b(?:you|your|which|whether|should i|shall i|do you|would you|could you|can you|okay|ok|proceed|continue|confirm|decide|choose|select)\b|请问|请选|是否|要不要|能否|可否|可以吗|好吗|行吗|选哪|选.+还是|怎么(?:选|处理|办)|如何(?:处理|选择)|你(?:选|要|想|希望|决定|确认|同意|看|觉得)|您(?:选|要|想|希望|决定|确认|同意|看|觉得)|(?:吗|么)\s*[?？]?\s*$/i
 const ADDRESSES_USER = /(?:^|[\s(（[【])@(?:用户|用户方|你|您|user|you|everyone|all|所有人|全体成员|全体)(?=$|[\s,，.。:：;；!！?？)）\]】])/i
-
-export const needsUserAttention = summary => (
-  typeof summary === 'string' && (BLOCKER_LEAD.test(summary) || ASKS_USER.test(summary) || /[?？]\s*$/.test(summary))
-)
 
 export const addressedToUser = text => typeof text === 'string' && ADDRESSES_USER.test(text)
 
+// Scan detail lines outside code and quotes for live blockers or questions aimed at the user.
+// A past failure that was already fixed (or reported as 0 failed) is normal evidence and collapses.
+function textNeedsUserAttention(text) {
+  if (typeof text !== 'string') return false
+  const lines = text.replace(/\r\n?/g, '\n').split('\n')
+  let fence = null
+  for (const raw of lines) {
+    if (fence !== null) {
+      if (new RegExp(`^${fence.char}{${fence.len},}\\s*$`).test(raw.trimStart())) fence = null
+      continue
+    }
+    if (/^\s{0,3}>/.test(raw)) continue
+    const open = /^(`{3,}|~{3,})/.exec(raw.trimStart())
+    if (open !== null) {
+      fence = { char: open[1][0], len: open[1].length }
+      continue
+    }
+    const line = maskInlineCode(raw).trim()
+    if (line === '') continue
+    if (ASKS_USER.test(line)) return true
+    if (QUESTION_TAIL.test(line) && QUESTION_CUE.test(line)) return true
+    if (BLOCKER_EMOJI.test(line)) return true
+    if ((RESOLVED_RECAP.test(line) || HISTORICAL_LEAD.test(line)) && !CURRENT_CONTRAST.test(line)) continue
+    for (const part of line.split(CLAUSE_SPLIT)) {
+      const clause = part.replace(CONJUNCTION_LEAD, '').trim()
+      if (clause === '' || NO_FAILURE.test(clause) || !DETAIL_BLOCKER_LEAD.test(clause)) continue
+      if (HYPOTHETICAL_LEAD.test(clause)) continue
+      return true
+    }
+  }
+  return false
+}
+
+export const needsUserAttention = summary => (
+  typeof summary === 'string' && (
+    BLOCKER_LEAD.test(summary)
+    || ASKS_USER.test(summary)
+    || /[?？]\s*$/.test(summary)
+    || textNeedsUserAttention(summary)
+  )
+)
+
 // Whether a layered reply may collapse to its summary. Approvals, questions, blockers, files,
-// and replies that @mention somebody keep the whole text visible.
+// and replies addressed to the user keep the whole text visible.
 export function summaryAllowed({ summary, text, hasFiles = false, mentions = false }) {
   if (typeof summary !== 'string' || summary.trim() === '') return false
   if (hasFiles || mentions) return false
   if (addressedToUser(text)) return false
-  if (needsUserAttention(summary)) return false
+  if (needsUserAttention(summary) || textNeedsUserAttention(text)) return false
   return true
 }
 

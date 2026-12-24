@@ -162,6 +162,8 @@ export const Bubbles = memo(function Bubbles({ texts, summaries, roster, selfId,
 // theirs is intercepted or cloned.
 function FoldCodeCopy({ code, actions }) {
   const [copied, setCopied] = useState(false)
+  const copyTimer = useRef(null)
+  useEffect(() => () => clearTimeout(copyTimer.current), [])
   const copy = async () => {
     try {
       if (typeof code === 'function' && typeof ClipboardItem !== 'undefined' && navigator.clipboard?.write) {
@@ -172,7 +174,9 @@ function FoldCodeCopy({ code, actions }) {
         const text = typeof code === 'function' ? await code() : code
         if (!await writeClipboard(text)) throw new Error('Could not copy the code block')
       }
-      setCopied(true); setTimeout(() => setCopied(false), 1000)
+      setCopied(true)
+      clearTimeout(copyTimer.current)
+      copyTimer.current = setTimeout(() => setCopied(false), 1000)
     } catch (error) { actions?.reportError?.(error, 'copy') }
   }
   return h('button', { type: 'button', className: 'bt-tool bt-fold-copy', 'aria-label': copied ? t('Copied') : t('Copy'), title: copied ? t('Copied') : t('Copy'), onClick: copy }, copied ? h(CheckIcon) : h(CopyIcon))
@@ -365,8 +369,10 @@ function MessageTools({ text, name, sessionId, react, actions, open: tapped }) {
   // (on-screen keyboard) while the popover is open.
   const [panel, setPanel] = useState(null)
   const [copied, setCopied] = useState(false)
+  const copyTimer = useRef(null)
   const tools = useRef(null)
   const pop = useRef(null)
+  useEffect(() => () => clearTimeout(copyTimer.current), [])
   const popupRoot = panel === null ? null : messagePopupRoot(panel.node)
   const scoped = panel !== null && popupRoot !== panel.node.ownerDocument.body
   const tick = useViewport(panel !== null)
@@ -405,7 +411,8 @@ function MessageTools({ text, name, sessionId, react, actions, open: tapped }) {
     try {
       if (!await writeClipboard(text)) throw new Error(t('Could not copy the message'))
       setCopied(true)
-      setTimeout(() => setCopied(false), 1000)
+      clearTimeout(copyTimer.current)
+      copyTimer.current = setTimeout(() => setCopied(false), 1000)
     } catch (error) {
       actions?.reportError?.(error, 'copy')
     }
@@ -780,13 +787,19 @@ export function GroupMessage({ bot, text, texts = [text], summaries, files = [],
   // The Reply tool quotes into the composer of the chat on screen: a group that has split
   // its public chat keeps going in a new Session, while its room id stays the same.
   const quoteSession = sessionId ?? room?.sessionId ?? room?.id
-  const visibleTexts = (Array.isArray(texts) ? texts : []).filter(entry => typeof entry === 'string' && entry !== '')
+  const rawTexts = Array.isArray(texts) ? texts : []
+  const visibleEntries = rawTexts
+    .map((entry, index) => ({ entry, index }))
+    .filter(({ entry }) => typeof entry === 'string' && entry !== '')
+  const visibleTexts = visibleEntries.map(({ entry }) => entry)
   const safeFiles = Array.isArray(files) ? files.filter(file => file !== null && typeof file === 'object') : []
   const fileList = presentedFiles(safeFiles).filter(file => file !== null && typeof file === 'object')
   const filesOnly = visibleTexts.length === 0 && fileList.length > 0
   const fileCards = fileList.length > 0 ? h(PresentedFiles, { files: fileList, openFile, actions }) : null
   // Files are a deliverable the user acts on, so a message that presents any stays fully open.
-  const visibleSummaries = Array.isArray(summaries) && fileList.length === 0 ? summaries : undefined
+  const visibleSummaries = Array.isArray(summaries) && fileList.length === 0
+    ? (visibleEntries.length === rawTexts.length ? summaries : visibleEntries.map(({ index }) => summaries[index]))
+    : undefined
   return h('div', { ref, className: 'bt-group-msg', 'data-bot-id': safeBot.id, ...messageAnchor(anchorSessionId, turn, 'response', messageId, messageIds) },
     h('span', { className: 'bt-group-name', style: flat ? undefined : { color: inkText(colorOf(safeBot)) } }, flat ? lead : null, safeBot.name,
       room?.admin === safeBot.id ? h('span', { className: 'bt-group-role' }, t('Admin')) : null,
@@ -1435,7 +1448,7 @@ const sameLegacyKeyList = (a, b) => {
 const sameGroupMessageProps = (a, b) => a.bot === b.bot
   && a.text === b.text
   && a.texts === b.texts
-  && a.summaries === b.summaries
+  && sameStringList(a.summaries, b.summaries)
   && a.files === b.files
   && a.openFile === b.openFile
   && a.room === b.room

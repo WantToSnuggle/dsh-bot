@@ -38,6 +38,16 @@ test('splitLayeredReply parses summary + detail, tolerates markup and keeps ever
   assert.equal(parsedQuoted.summary, 'Done')
   assert.ok(parsedQuoted.detail.includes('<detail>x</detail>'))
   assert.ok(parsedQuoted.detail.endsWith('still here'))
+  // A closing tag inside inline code is content too: an unclosed reply keeps it verbatim, while
+  // a later real closing tag still ends the detail.
+  assert.equal(
+    splitLayeredReply('<summary>S</summary>\n<detail>代码: `</detail>` 说明结束').detail,
+    '代码: `</detail>` 说明结束',
+  )
+  assert.equal(
+    splitLayeredReply('<summary>S</summary>\n<detail>代码: `</detail>` 说明</detail>').detail,
+    '代码: `</detail>` 说明',
+  )
   // A reply cut off before its closing tag keeps the detail it has.
   const cut = splitLayeredReply('<summary>部分结果</summary>\n<detail>第一段，还在输出')
   assert.deepEqual(cut, { summary: '部分结果', detail: '第一段，还在输出', text: '部分结果\n\n第一段，还在输出' })
@@ -88,6 +98,75 @@ test('summaryAllowed keeps user-action, blocker, mention and file replies expand
   assert.deepEqual(layerBotReply(LAYERED), { text: CLEAN, summary: SUMMARY })
   // A truncated detail is never lost either: tags are stripped and the text stays whole.
   assert.deepEqual(layerBotReply('<summary>部分</summary>\n<detail>还没写完'), { text: '部分\n\n还没写完', summary: '部分' })
+})
+
+test('summaryAllowed keeps live blockers, questions, and user actions in detail expanded', () => {
+  assert.equal(summaryAllowed({
+    summary: '方案已整理好。',
+    text: '方案已整理好。\n\n⚠ 部署失败：端口被占用，需要用户处理。',
+  }), false)
+  assert.equal(summaryAllowed({
+    summary: '整理了两个方案。',
+    text: '整理了两个方案。\n\n请问您选方案 A 还是方案 B？',
+  }), false)
+  assert.equal(summaryAllowed({
+    summary: '任务已完成。',
+    text: '任务已完成。\n\n部署失败：端口 3000 被占用。',
+  }), false)
+  assert.equal(summaryAllowed({
+    summary: '任务已完成。',
+    text: '任务已完成。\n\n无法连接数据库，服务未启动。',
+  }), false)
+  assert.equal(summaryAllowed({
+    summary: '处理中。',
+    text: '处理中。\n\n已修复部分问题，但部署仍然失败，无法继续。',
+  }), false)
+  assert.equal(summaryAllowed({
+    summary: '处理中。',
+    text: '处理中。\n\n其他都完成，服务启动失败，无法继续。',
+  }), false)
+  assert.equal(summaryAllowed({
+    summary: '测试完成。',
+    text: '测试完成。\n\n测试 1 个用例失败，其余通过。',
+  }), false)
+  // Code fences, blockquotes, and inline code hold examples, not live blockers or questions.
+  assert.equal(summaryAllowed({
+    summary: '3 项测试通过。',
+    text: '3 项测试通过。\n\n```\nerror: build failed\n❌ 构建失败\n```',
+  }), true)
+  assert.equal(summaryAllowed({
+    summary: '3 项测试通过。',
+    text: '3 项测试通过。\n\n> ⚠ 之前部署失败\n\n结果正常。',
+  }), true)
+  assert.equal(summaryAllowed({
+    summary: '3 项测试通过。',
+    text: '3 项测试通过。\n\n日志关键词 `error` 已处理，历史问题 `请问选哪个？` 已归档。',
+  }), true)
+  assert.equal(summaryAllowed({
+    summary: '完成。',
+    text: '完成。\n\n```\n// do you want to continue?\n```',
+  }), true)
+  // A past failure that is fixed, zero failures, or ordinary error-handling prose stays short.
+  assert.equal(summaryAllowed({
+    summary: '修复后测试通过。',
+    text: '修复后测试通过。\n\n之前构建因依赖版本报错失败，已修复并补充回归测试，现在 17/17 通过。',
+  }), true)
+  assert.equal(summaryAllowed({
+    summary: '构建恢复通过。',
+    text: '构建恢复通过。\n\n首次构建失败，重试后通过。',
+  }), true)
+  assert.equal(summaryAllowed({
+    summary: '17 项测试通过。',
+    text: '17 项测试通过。\n\n测试结果：17 passed, 0 failed。错误：无。',
+  }), true)
+  assert.equal(summaryAllowed({
+    summary: '文档已更新。',
+    text: '文档已更新。\n\n错误处理已完善，失败重试机制已加入。没有出现任何失败。',
+  }), true)
+  assert.equal(summaryAllowed({
+    summary: '脚本已更新。',
+    text: '脚本已更新。\n\n如果构建失败，脚本会自动重试。',
+  }), true)
 })
 
 test('stackReplies lines up summaries with texts and leaves older rows without one', () => {
@@ -242,19 +321,36 @@ test('host stores clean full text plus summary, searches the detail, and keeps p
   const plainRecord = rt.ledger.records('group-r1').find(item => item.seq === plain.roomSeq)
   assert.equal('summary' in plainRecord, false)
 
-  // Exceptions: replies that @mention someone, ask the user, or report a blocker keep the full text.
+  // Exceptions: user-directed @mentions, questions, blockers, and files keep the full text.
+  await post('<summary>请复核。</summary>\n<detail>@用户 看下 12.5% 这个数字。</detail>')
+  const userMentionRecord = rt.ledger.records('group-r1').find(item => item.text === '请复核。\n\n@用户 看下 12.5% 这个数字。')
+  assert.ok(userMentionRecord)
+  assert.equal(userMentionRecord.summary, undefined)
+  // Mentioning other group Bots in the detail does not cancel the summary.
   await post('<summary>请 @Writer 复核。</summary>\n<detail>@Writer 看下 12.5% 这个数字。</detail>')
   const mentionRecord = rt.ledger.records('group-r1').find(item => item.text === '请 @Writer 复核。\n\n@Writer 看下 12.5% 这个数字。')
   assert.ok(mentionRecord)
-  assert.equal(mentionRecord.summary, undefined)
+  assert.equal(mentionRecord.summary, '请 @Writer 复核。')
   assert.equal(mentionRecord.mentionRefs?.length, 2)
   for (const ref of mentionRecord.mentionRefs) {
     assert.equal(mentionRecord.text.slice(ref.start, ref.end), '@Writer', 'mention offsets follow the cleaned text')
   }
+  await post('<summary>结果已同步。</summary>\n<detail>已按 @Chief 和 @Writer 的意见核对 12.5%。</detail>')
+  const teamMentionRecord = rt.ledger.records('group-r1').find(item => item.text === '结果已同步。\n\n已按 @Chief 和 @Writer 的意见核对 12.5%。')
+  assert.ok(teamMentionRecord)
+  assert.equal(teamMentionRecord.summary, '结果已同步。')
   await post('<summary>部署失败：端口被占用</summary>\n<detail>详细日志见下。</detail>')
   const blockedRecord = rt.ledger.records('group-r1').find(item => item.text === '部署失败：端口被占用\n\n详细日志见下。')
   assert.ok(blockedRecord)
   assert.equal(blockedRecord.summary, undefined)
+  await post('<summary>方案已整理好。</summary>\n<detail>⚠ 部署失败：端口被占用，需要用户处理。</detail>')
+  const detailBlockedRecord = rt.ledger.records('group-r1').find(item => item.text === '方案已整理好。\n\n⚠ 部署失败：端口被占用，需要用户处理。')
+  assert.ok(detailBlockedRecord)
+  assert.equal(detailBlockedRecord.summary, undefined)
+  await post('<summary>整理了两个方案。</summary>\n<detail>请问您选方案 A 还是方案 B？</detail>')
+  const detailQuestionRecord = rt.ledger.records('group-r1').find(item => item.text === '整理了两个方案。\n\n请问您选方案 A 还是方案 B？')
+  assert.ok(detailQuestionRecord)
+  assert.equal(detailQuestionRecord.summary, undefined)
   await post('<summary>需要你确认是否覆盖配置？</summary>\n<detail>两个选项：是 / 否。</detail>')
   const asksRecord = rt.ledger.records('group-r1').find(item => item.text === '需要你确认是否覆盖配置？\n\n两个选项：是 / 否。')
   assert.ok(asksRecord)
@@ -280,6 +376,7 @@ test('host member turn streams full interim text, collapses the final reply, and
   assert.match(prompt, /Reply with your message for the group, no name prefix/)
   assert.match(prompt, /<summary>\.\.\.<\/summary>/)
   assert.match(prompt, /<detail>\.\.\.<\/detail>/)
+  assert.match(prompt, /Mentioning other group Bots in the detail does not prevent layering\./)
   host.begin('gb')
   const waiter = [...rt.roomWaiters.values()].find(item => item.botId === 'b')
   assert.ok(waiter, 'Writer turn registered its room waiter')
@@ -518,6 +615,23 @@ test('old replies without a summary, file replies, and streaming text stay fully
   assert.ok(liveBubble().textContent.includes(SHORT_SUMMARY))
   assert.ok(!liveBubble().textContent.includes('Detail marker'), 'settled reply collapses to the summary')
   assert.equal(liveBubble().getAttribute('data-bt-layer'), 'collapsed')
+  assert.ok(document.querySelector('[data-bt-layer-toggle]'))
+})
+
+test('empty texts do not shift summaries to the wrong bubble', async (t) => {
+  const env = await clientEnv(t)
+  const { api, document, root } = env
+  await act(async () => {
+    root.render(h(api.GroupMessage, groupProps(env, {
+      texts: ['', FULL_TEXT],
+      summaries: [undefined, SHORT_SUMMARY],
+    })))
+  })
+  const bubble = document.querySelector('.bt-bubble')
+  assert.ok(bubble)
+  assert.equal(bubble.getAttribute('data-bt-layer'), 'collapsed')
+  assert.ok(bubble.textContent.includes(SHORT_SUMMARY))
+  assert.ok(!bubble.textContent.includes('Detail marker'))
   assert.ok(document.querySelector('[data-bt-layer-toggle]'))
 })
 

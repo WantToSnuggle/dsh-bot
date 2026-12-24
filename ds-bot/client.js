@@ -83954,6 +83954,8 @@ var Bubbles = memo(function Bubbles2({ texts: texts2, summaries, roster, selfId,
 }, sameBubbles, "Bubbles");
 function FoldCodeCopy({ code, actions }) {
   const [copied, setCopied] = (0, import_react67.useState)(false);
+  const copyTimer = (0, import_react67.useRef)(null);
+  (0, import_react67.useEffect)(() => () => clearTimeout(copyTimer.current), []);
   const copy2 = async () => {
     try {
       if (typeof code === "function" && typeof ClipboardItem !== "undefined" && navigator.clipboard?.write) {
@@ -83964,7 +83966,8 @@ function FoldCodeCopy({ code, actions }) {
         if (!await (0, import_dsh_client_ui_primitives.writeClipboard)(text)) throw new Error("Could not copy the code block");
       }
       setCopied(true);
-      setTimeout(() => setCopied(false), 1e3);
+      clearTimeout(copyTimer.current);
+      copyTimer.current = setTimeout(() => setCopied(false), 1e3);
     } catch (error) {
       actions?.reportError?.(error, "copy");
     }
@@ -84124,8 +84127,10 @@ function useDismiss(open, close, refs) {
 function MessageTools({ text, name, sessionId, react, actions, open: tapped }) {
   const [panel, setPanel] = (0, import_react67.useState)(null);
   const [copied, setCopied] = (0, import_react67.useState)(false);
+  const copyTimer = (0, import_react67.useRef)(null);
   const tools = (0, import_react67.useRef)(null);
   const pop = (0, import_react67.useRef)(null);
+  (0, import_react67.useEffect)(() => () => clearTimeout(copyTimer.current), []);
   const popupRoot = panel === null ? null : messagePopupRoot(panel.node);
   const scoped2 = panel !== null && popupRoot !== panel.node.ownerDocument.body;
   const tick = useViewport(panel !== null);
@@ -84168,7 +84173,8 @@ function MessageTools({ text, name, sessionId, react, actions, open: tapped }) {
     try {
       if (!await (0, import_dsh_client_ui_primitives.writeClipboard)(text)) throw new Error(t("Could not copy the message"));
       setCopied(true);
-      setTimeout(() => setCopied(false), 1e3);
+      clearTimeout(copyTimer.current);
+      copyTimer.current = setTimeout(() => setCopied(false), 1e3);
     } catch (error) {
       actions?.reportError?.(error, "copy");
     }
@@ -84560,12 +84566,14 @@ function GroupMessage({ bot, text, texts: texts2 = [text], summaries, files = []
   const flat = layoutOf(roster?.prefs) === "flat";
   const took = Number.isFinite(duration) && duration >= 1e3 ? elapsedLabel(duration) : void 0;
   const quoteSession = sessionId ?? room2?.sessionId ?? room2?.id;
-  const visibleTexts = (Array.isArray(texts2) ? texts2 : []).filter((entry) => typeof entry === "string" && entry !== "");
+  const rawTexts = Array.isArray(texts2) ? texts2 : [];
+  const visibleEntries = rawTexts.map((entry, index) => ({ entry, index })).filter(({ entry }) => typeof entry === "string" && entry !== "");
+  const visibleTexts = visibleEntries.map(({ entry }) => entry);
   const safeFiles = Array.isArray(files) ? files.filter((file) => file !== null && typeof file === "object") : [];
   const fileList = presentedFiles(safeFiles).filter((file) => file !== null && typeof file === "object");
   const filesOnly = visibleTexts.length === 0 && fileList.length > 0;
   const fileCards = fileList.length > 0 ? (0, import_react67.createElement)(PresentedFiles, { files: fileList, openFile, actions }) : null;
-  const visibleSummaries = Array.isArray(summaries) && fileList.length === 0 ? summaries : void 0;
+  const visibleSummaries = Array.isArray(summaries) && fileList.length === 0 ? visibleEntries.length === rawTexts.length ? summaries : visibleEntries.map(({ index }) => summaries[index]) : void 0;
   return (0, import_react67.createElement)(
     "div",
     { ref, className: "bt-group-msg", "data-bot-id": safeBot.id, ...messageAnchor(anchorSessionId, turn, "response", messageId, messageIds) },
@@ -85181,7 +85189,7 @@ var sameLegacyKeyList = (a, b2) => {
   for (let i = 0; i < a.length; i += 1) if (a[i] !== b2[i]) return false;
   return true;
 };
-var sameGroupMessageProps = (a, b2) => a.bot === b2.bot && a.text === b2.text && a.texts === b2.texts && a.summaries === b2.summaries && a.files === b2.files && a.openFile === b2.openFile && a.room === b2.room && a.sessionId === b2.sessionId && a.actions === b2.actions && a.msgKey === b2.msgKey && sameLegacyKeyList(a.legacyMsgKeys, b2.legacyMsgKeys) && a.time === b2.time && a.duration === b2.duration && a.claims === b2.claims && a.changes === b2.changes && a.useUi === b2.useUi && a.whole === b2.whole && a.locale === b2.locale && a.anchorSessionId === b2.anchorSessionId && a.turn === b2.turn && a.messageId === b2.messageId && a.messageIds === b2.messageIds && a.mentionRefs === b2.mentionRefs && a.mentionRefsByText === b2.mentionRefsByText && a.mentionTimesByText === b2.mentionTimesByText && layoutOf(a.roster?.prefs) === layoutOf(b2.roster?.prefs) && sameMentionBots(a.roster?.bots, b2.roster?.bots);
+var sameGroupMessageProps = (a, b2) => a.bot === b2.bot && a.text === b2.text && a.texts === b2.texts && sameStringList(a.summaries, b2.summaries) && a.files === b2.files && a.openFile === b2.openFile && a.room === b2.room && a.sessionId === b2.sessionId && a.actions === b2.actions && a.msgKey === b2.msgKey && sameLegacyKeyList(a.legacyMsgKeys, b2.legacyMsgKeys) && a.time === b2.time && a.duration === b2.duration && a.claims === b2.claims && a.changes === b2.changes && a.useUi === b2.useUi && a.whole === b2.whole && a.locale === b2.locale && a.anchorSessionId === b2.anchorSessionId && a.turn === b2.turn && a.messageId === b2.messageId && a.messageIds === b2.messageIds && a.mentionRefs === b2.mentionRefs && a.mentionRefsByText === b2.mentionRefsByText && a.mentionTimesByText === b2.mentionTimesByText && layoutOf(a.roster?.prefs) === layoutOf(b2.roster?.prefs) && sameMentionBots(a.roster?.bots, b2.roster?.bots);
 var MemoEarlierUser = memo(EarlierUser, void 0, "EarlierUser");
 var MemoGroupMessage = memo(GroupMessage, sameGroupMessageProps, "GroupMessage");
 var MemoGroupPostRow = memo(function GroupPostRow({ row, sessionId, roster, actions, useUi, hasUi, claimedPostKeys, openFile, locale }) {
