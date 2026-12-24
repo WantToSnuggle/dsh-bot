@@ -24,6 +24,41 @@ const { JSDOM } = createRequire(join(process.env.DSH_HARNESS ?? join(PLUGIN, '..
 const LAYERED = '<summary>3 项测试通过，耗时 2.1 秒。</summary>\n<detail>## 详情\n\n- npm test: 3 passed\n- 关键文件：src/host/groups.js\n\n```js\nconst n = 3\n```</detail>'
 const SUMMARY = '3 项测试通过，耗时 2.1 秒。'
 const CLEAN = '3 项测试通过，耗时 2.1 秒。\n\n## 详情\n\n- npm test: 3 passed\n- 关键文件：src/host/groups.js\n\n```js\nconst n = 3\n```'
+const B1_BLOCKED = [
+  '错误仍存在',
+  '报错仍未消除',
+  '异常未解决',
+  '阻塞未解除',
+  '失败未解决',
+  '接口报错导致数据不一致',
+  '构建失败原因待查',
+  '测试失败率 20%',
+  'Tests: 2 failed',
+  'Result: 3 errors',
+  'Summary: 1 failure',
+  'Uncaught exception in main',
+  'Exception: TimeoutException',
+  'Unhandled rejection',
+  '进程崩溃退出',
+  '服务超时未恢复',
+  '部署卡死在 50%',
+  '测试未通过',
+  '修复后测试仍未通过',
+  '修复后仍然失败',
+]
+const B1_CONCISE = [
+  '本次改动无需用户确认，无需补充材料。',
+  '配置无需你处理，已自动生效。',
+  '本次修改不需要用户确认，也不需要补充测试。',
+  'We cannot reproduce the crash locally.',
+  'Error-handling middleware 已重构。',
+  'Failure-mode 分析如下',
+  '起初构建失败，修复后全部测试通过。',
+  '已修复，不需要用户确认。',
+  '0 exceptions',
+  'Exception: None',
+  'No tests failed',
+]
 
 test('splitLayeredReply parses summary + detail, tolerates markup and keeps every character', () => {
   assert.deepEqual(splitLayeredReply(LAYERED), { summary: SUMMARY, detail: CLEAN.slice(SUMMARY.length + 2), text: CLEAN })
@@ -167,6 +202,35 @@ test('summaryAllowed keeps live blockers, questions, and user actions in detail 
     summary: '脚本已更新。',
     text: '脚本已更新。\n\n如果构建失败，脚本会自动重试。',
   }), true)
+})
+
+test('summaryAllowed keeps unresolved failures live and negated user actions concise (B1)', () => {
+  const summary = '任务已完成。'
+  const text = detail => `${summary}\n\n${detail}`
+  for (const detail of B1_BLOCKED) {
+    assert.equal(summaryAllowed({ summary, text: text(detail) }), false, `expected expanded for ${detail}`)
+    assert.deepEqual(
+      layerBotReply(`<summary>${summary}</summary>\n<detail>${detail}</detail>`),
+      { text: text(detail) },
+      `expected layered fallback for ${detail}`,
+    )
+  }
+  for (const detail of B1_CONCISE) {
+    assert.equal(summaryAllowed({ summary, text: text(detail) }), true, `expected summary for ${detail}`)
+    assert.deepEqual(
+      layerBotReply(`<summary>${summary}</summary>\n<detail>${detail}</detail>`),
+      { text: text(detail), summary },
+      `expected layered summary for ${detail}`,
+    )
+  }
+  // Negated confirmation in the summary itself must not be mistaken for a request to the user.
+  assert.equal(needsUserAttention('本次改动无需用户确认，已自动生效。'), false)
+  assert.equal(needsUserAttention('Error-handling middleware 已重构。'), false)
+  // Real user-directed requests and unresolved failures still stay expanded.
+  assert.equal(needsUserAttention('需要你确认是否覆盖配置'), true)
+  assert.equal(needsUserAttention('部署失败：端口 3000 被占用'), true)
+  assert.equal(needsUserAttention('Tests: 2 failed'), true)
+  assert.equal(needsUserAttention('Uncaught exception in main'), true)
 })
 
 test('stackReplies lines up summaries with texts and leaves older rows without one', () => {
@@ -364,6 +428,31 @@ test('host stores clean full text plus summary, searches the detail, and keeps p
   const fileRecord = rt.ledger.records('group-r1').filter(item => item.text?.includes('src/host/groups.js')).at(-1)
   assert.ok(fileRecord?.presented?.length > 0)
   assert.equal(fileRecord.summary, undefined)
+})
+
+test('host applies B1 layered summary exceptions end to end', async (t) => {
+  const host = await startHost(t)
+  const { rt } = host
+  rt.ledger.open('group-r1')
+  rt.ledger.append('group-r1', { event: 'anchor', id: 'anchor-1', from: 'r1', time: Date.now() })
+  const room = rt.roomOf('r1')
+  const sender = rt.botOf('d')
+  const post = text => rt.postToRoom(room, sender, text, { route: { kind: 'visible' }, externalPost: true })
+  const summary = '任务已完成。'
+  for (const detail of B1_BLOCKED) {
+    await post(`<summary>${summary}</summary>\n<detail>${detail}</detail>`)
+    const record = rt.ledger.records('group-r1').find(item => item.text === `${summary}\n\n${detail}`)
+    assert.ok(record, `host recorded ${detail}`)
+    assert.equal(record.summary, undefined, `host keeps ${detail} expanded`)
+  }
+  for (const detail of B1_CONCISE) {
+    await post(`<summary>${summary}</summary>\n<detail>${detail}</detail>`)
+    const record = rt.ledger.records('group-r1').find(item => item.text === `${summary}\n\n${detail}`)
+    assert.ok(record, `host recorded ${detail}`)
+    assert.equal(record.summary, summary, `host keeps summary for ${detail}`)
+    const [row] = rt.groupRows('r1', record.seq, record.seq)
+    assert.equal(row.summary, summary, `host row exposes summary for ${detail}`)
+  }
 })
 
 test('host member turn streams full interim text, collapses the final reply, and teaches the convention in the prompt', async (t) => {
