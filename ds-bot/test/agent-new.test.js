@@ -9,6 +9,12 @@ test('reuse the just-created Session until the DSH list can decide whether it is
   assert.equal(agentSessionToReuse({ byId: { new: blank } }, 'new', 'new'), 'new')
   assert.equal(agentSessionToReuse({ byId: { new: { ...blank, blank: false } } }, 'new', 'new'), undefined)
   assert.equal(agentSessionToReuse({ byId: { old: existing, new: blank } }, 'old', 'new'), undefined)
+  // A host-created Session can enter the DSH list before its blank metadata:
+  // it is titled empty and neither blank nor running yet, so keep reusing it.
+  assert.equal(agentSessionToReuse(
+    { byId: { new: { blank: false, title: null, running: false, updatedAt: 123 } } }, 'new', 'new'), 'new')
+  assert.equal(agentSessionToReuse({ byId: { new: { blank: false, displayTitle: '', running: false } } }, 'new', 'new'), 'new')
+  assert.equal(agentSessionToReuse({ byId: { new: { blank: false, displayTitle: '', running: true } } }, 'new', 'new'), undefined)
   assert.equal(agentSessionToReuse({ byId: { new: blank } }, 'new'), 'new')
   assert.equal(agentSessionToReuse({ byId: {} }), undefined)
 })

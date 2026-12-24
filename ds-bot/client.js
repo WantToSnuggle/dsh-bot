@@ -129096,9 +129096,17 @@ function installTitle(document2, Observer = globalThis.MutationObserver) {
 }
 
 // src/client/agent-new.js
+function pendingSessionReusable(row) {
+  if (row === void 0) return true;
+  if (row.blank === true || row.running === true) return false;
+  return String(row.displayTitle ?? row.title ?? "").trim() === "";
+}
 function agentSessionToReuse(list, latest, pending) {
-  if (pending !== void 0 && list.byId[pending] === void 0) return pending;
+  if (pending !== void 0 && pendingSessionReusable(list.byId[pending])) return pending;
   return latest !== void 0 && list.byId[latest]?.blank === true ? latest : void 0;
+}
+function agentCreateSource(current2, currentOwner, agentId, latest) {
+  return current2 !== void 0 && currentOwner === agentId ? current2 : latest;
 }
 function singleFlight(map, key, run2) {
   const running = map.get(key);
@@ -129742,7 +129750,7 @@ function apply(ctx) {
         if (indexed.agentOf[id] !== void 0 || listed[id] === void 0) pendingAdopt.delete(id);
       }
       for (const [agentId, sessionId] of pendingAgentSession) {
-        if (listed[sessionId] !== void 0 || indexed.agentOf[sessionId] !== agentId) pendingAgentSession.delete(agentId);
+        if (listed[sessionId] !== void 0 && !pendingSessionReusable(listed[sessionId]) || indexed.agentOf[sessionId] !== agentId) pendingAgentSession.delete(agentId);
       }
       const activeIds = /* @__PURE__ */ new Set([...indexed.bots.map(currentPart), ...indexed.rooms.map((room2) => room2.sessionId ?? room2.id)]);
       for (const id of refreshed) {
@@ -130309,14 +130317,16 @@ ${rules.join("\n")}` : rules.join("\n");
             const list = ctx.sessions.list.getSnapshot();
             const latest = latestAgentSession(agentId, list);
             const pending = pendingAgentSession.get(agentId);
-            if (pending !== void 0 && list.byId[pending] !== void 0) pendingAgentSession.delete(agentId);
+            if (pending !== void 0 && !pendingSessionReusable(list.byId[pending])) pendingAgentSession.delete(agentId);
             const reuse = agentSessionToReuse(list, latest, pending);
             if (reuse !== void 0) {
               actions.openAgentSession(reuse);
               return reuse;
             }
-            const { sessionId } = await after(call("agent-session", { agentId, workspaceId: workspaceOf(latest) }));
-            if (ctx.sessions.list.getSnapshot().byId[sessionId] === void 0) pendingAgentSession.set(agentId, sessionId);
+            const current2 = mainView();
+            const source = agentCreateSource(current2, current2 === void 0 ? void 0 : agentOfSession(current2), agentId, latest);
+            const { sessionId } = await after(call("agent-session", { agentId, workspaceId: workspaceOf(source) }));
+            pendingAgentSession.set(agentId, sessionId);
             actions.openAgentSession(sessionId);
             return sessionId;
           });

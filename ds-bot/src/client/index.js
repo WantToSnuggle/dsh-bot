@@ -114,7 +114,7 @@ import { listedOpener } from './open-listed.js'
 import { installTitle } from './branding.js'
 import { createStatePoll } from './polling.js'
 import { installMotionRest } from './motion-rest.js'
-import { agentSessionToReuse, singleFlight } from './agent-new.js'
+import { agentCreateSource, agentSessionToReuse, pendingSessionReusable, singleFlight } from './agent-new.js'
 import { TextSelectionAction, ANNOTATION_CSS } from './text-annotation.js'
 import { installAgentForks } from './agent-fork.js'
 import { watchBotCompletions } from './bot-completions.js'
@@ -234,7 +234,7 @@ export function apply(ctx) {
         if (indexed.agentOf[id] !== undefined || listed[id] === undefined) pendingAdopt.delete(id)
       }
       for (const [agentId, sessionId] of pendingAgentSession) {
-        if (listed[sessionId] !== undefined || indexed.agentOf[sessionId] !== agentId) pendingAgentSession.delete(agentId)
+        if ((listed[sessionId] !== undefined && !pendingSessionReusable(listed[sessionId])) || indexed.agentOf[sessionId] !== agentId) pendingAgentSession.delete(agentId)
       }
       const activeIds = new Set([...indexed.bots.map(currentPart), ...indexed.rooms.map(room => room.sessionId ?? room.id)])
       for (const id of refreshed) {
@@ -852,14 +852,16 @@ export function apply(ctx) {
             const list = ctx.sessions.list.getSnapshot()
             const latest = latestAgentSession(agentId, list)
             const pending = pendingAgentSession.get(agentId)
-            if (pending !== undefined && list.byId[pending] !== undefined) pendingAgentSession.delete(agentId)
+            if (pending !== undefined && !pendingSessionReusable(list.byId[pending])) pendingAgentSession.delete(agentId)
             const reuse = agentSessionToReuse(list, latest, pending)
             if (reuse !== undefined) {
               actions.openAgentSession(reuse)
               return reuse
             }
-            const { sessionId } = await after(call('agent-session', { agentId, workspaceId: workspaceOf(latest) }))
-            if (ctx.sessions.list.getSnapshot().byId[sessionId] === undefined) pendingAgentSession.set(agentId, sessionId)
+            const current = mainView()
+            const source = agentCreateSource(current, current === undefined ? undefined : agentOfSession(current), agentId, latest)
+            const { sessionId } = await after(call('agent-session', { agentId, workspaceId: workspaceOf(source) }))
+            pendingAgentSession.set(agentId, sessionId)
             actions.openAgentSession(sessionId)
             return sessionId
           })

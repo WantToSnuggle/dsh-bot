@@ -1,8 +1,22 @@
 // Until the DSH list catches up, the create result is the only record of
-// the Session we just opened. Once listed, use DSH's blank flag.
+// the Session we just opened. A host-created Session can also arrive before
+// its blank metadata (blank:false, empty title, not running): keep that id
+// reusable until DSH confirms blank or the Session is actually engaged.
+export function pendingSessionReusable(row) {
+  if (row === undefined) return true
+  if (row.blank === true || row.running === true) return false
+  return String(row.displayTitle ?? row.title ?? '').trim() === ''
+}
+
 export function agentSessionToReuse(list, latest, pending) {
-  if (pending !== undefined && list.byId[pending] === undefined) return pending
+  if (pending !== undefined && pendingSessionReusable(list.byId[pending])) return pending
   return latest !== undefined && list.byId[latest]?.blank === true ? latest : undefined
+}
+
+// + creates beside what the user is reading; an unrelated Bot/group Session
+// falls back to the Agent's most recently active Session.
+export function agentCreateSource(current, currentOwner, agentId, latest) {
+  return current !== undefined && currentOwner === agentId ? current : latest
 }
 
 /**
