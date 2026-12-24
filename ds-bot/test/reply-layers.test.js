@@ -321,11 +321,14 @@ const roster = { bots: [writer], byId: { b: writer }, rooms: [room], roomsById: 
 async function clientEnv(t) {
   const dom = new JSDOM('<!doctype html><html><body><div id="mount"></div></body></html>', { url: 'http://localhost/' })
   const win = dom.window
+  const timers = new Set()
+  const schedule = (fn, ms, ...args) => { const id = setTimeout(fn, ms, ...args); timers.add(id); return id }
+  const cancel = (id) => { timers.delete(id); clearTimeout(id) }
   win.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} })
   win.ResizeObserver = class { observe() {} unobserve() {} disconnect() {} }
   win.IntersectionObserver = class { observe() {} unobserve() {} disconnect() {} }
-  win.requestAnimationFrame = cb => setTimeout(() => cb(performance.now()), 0)
-  win.cancelAnimationFrame = id => clearTimeout(id)
+  win.requestAnimationFrame = cb => schedule(() => cb(performance.now()), 0)
+  win.cancelAnimationFrame = id => cancel(id)
   const globalKeys = ['window', 'document', 'navigator', 'Element', 'HTMLElement', 'SVGElement', 'Node', 'MutationObserver', 'ResizeObserver', 'IntersectionObserver', 'Event', 'MouseEvent', 'getComputedStyle', 'requestAnimationFrame', 'cancelAnimationFrame', 'IS_REACT_ACT_ENVIRONMENT']
   const saved = new Map(globalKeys.map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]))
   Object.defineProperties(globalThis, Object.fromEntries(Object.entries({
@@ -377,8 +380,8 @@ async function clientEnv(t) {
     location: win.location,
     URL,
     URLSearchParams,
-    setTimeout,
-    clearTimeout,
+    setTimeout: schedule,
+    clearTimeout: cancel,
     queueMicrotask,
     performance,
     Promise,
@@ -399,6 +402,8 @@ async function clientEnv(t) {
   const root = createRoot(mountPoint)
   t.after(async () => {
     await act(async () => { root.unmount() })
+    for (const id of timers) clearTimeout(id)
+    timers.clear()
     for (const [key, desc] of saved) {
       if (desc === undefined) delete globalThis[key]
       else Object.defineProperty(globalThis, key, desc)
