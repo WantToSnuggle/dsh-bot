@@ -65,6 +65,7 @@ import { REPLY_ELISION, parseReplies, presentedFiles, relayRange, stripRelayPref
 import { viaIsIm, viaOf } from '../shared/im-platforms.js'
 import { captureMentionRefs, mentionSpans, referenceSpans, speakerOf } from '../shared/mentions.js'
 import { stripToolCallTags } from '../shared/assistant-text.js'
+import { splitLayeredReply, summaryAllowed } from '../shared/reply-layers.js'
 
 const ROOM_LOG_MAX = 60
 const ROOM_FIRST_LOOK = 12
@@ -195,8 +196,9 @@ export const referenceNote = references => (references?.length
   ? `Conversations the user referenced in this round:\n\n${references.map(reference => reference.text).join('\n\n')}`
   : '')
 
-const ROOM_REPLY = 'Reply with your message for the group, no name prefix: in a discussion, one or two short messages. When you are asked to do something, call your first tool in the same step as your opening note — if you stop without a tool call, your turn ends and no work runs. The group does not wait for you and sees what you write while you work: say what you will do, write again only when something matters, and end with the result, never a promise to do it later. Reply [PASS] to stay silent when you have nothing new to add or the message is for someone else.'
-const ROOM_REPLY_COMPACT = 'Reply for the group (no name prefix; [PASS] to stay silent).'
+const ROOM_LAYERS = 'Layered replies: when you post a full result or a longer answer for the user, start with <summary>...</summary> holding a 1-3 line, conclusion-first summary (result, key numbers, risks, anything awaiting a decision), then <detail>...</detail> holding the complete answer: process, evidence, commands, file paths, data, caveats. The chat shows only the summary until the user expands it, while other members and history keep the whole detail, so never shorten or omit facts, code, or numbers in the detail. Put the tags on their own lines. Do not use the tags for short acknowledgements or progress notes, or whenever you ask the user something, need a decision or approval, report a blocker or failure, present or attach files, or @mention someone: write those as plain text.'
+const ROOM_REPLY = `Reply with your message for the group, no name prefix: in a discussion, one or two short messages. When you are asked to do something, call your first tool in the same step as your opening note — if you stop without a tool call, your turn ends and no work runs. The group does not wait for you and sees what you write while you work: say what you will do, write again only when something matters, and end with the result, never a promise to do it later. Reply [PASS] to stay silent when you have nothing new to add or the message is for someone else. ${ROOM_LAYERS}`
+const ROOM_REPLY_COMPACT = 'Reply for the group (no name prefix; [PASS] to stay silent). Full results: <summary>...</summary> (1-3 conclusion-first lines shown first) then <detail>...</detail> (complete content, never shortened); short, user-action, file, or @ replies stay plain text.'
 const ROOM_CALLS = 'Use delegate_work to assign tasks to group members; their results return to you automatically once finished. Plain "@Name" in your message text is display-only and never wakes or delegates to other members.'
 
 const slotLabel = (slot, self) => {
@@ -757,7 +759,7 @@ export function install(rt) {
   const lineWriteKey = (room, seq) => lineWriteKeyOf(room.id, seq)
   const maskRoomLine = (line, mask, fileMask = mask) => {
     let projected = line
-    for (const field of ['text', 'message', 'detail', 'helper', 'path', 'title', 'next', 'changes']) {
+    for (const field of ['text', 'summary', 'message', 'detail', 'helper', 'path', 'title', 'next', 'changes']) {
       if (line[field] === undefined) continue
       const value = mask(line[field])
       if (value !== line[field]) projected = { ...projected, [field]: value }
@@ -779,6 +781,36 @@ export function install(rt) {
   rt.lineWriteKeysOf = roomId => [...lineWrites.keys()].filter(key => String(key).startsWith(`${bookOf(roomId)}:`))
   const appendLine = (room, line, references, options) => {
     ensureRoomLog(room)
+    // Stored mention offsets were measured on the raw text, so stripping layer tags invalidates them.
+    let layered = false
+    if (line.kind === undefined && line.botId !== undefined && typeof line.text === 'string') {
+      const keepFull = options?.keepFull === true
+      let candidate = keepFull ? undefined : line.summary
+      if (candidate === undefined) {
+        const split = splitLayeredReply(line.text)
+        if (split !== null) {
+          if (!keepFull) candidate = split.summary
+          line = { ...line, text: split.text }
+          layered = true
+        }
+      }
+      let allowed = false
+      if (candidate !== undefined && !keepFull) {
+        const bots = room.members.map(rt.botOf).filter(Boolean)
+        const { all, found } = mentionsIn(line.text, bots, references)
+        allowed = summaryAllowed({
+          summary: candidate,
+          text: line.text,
+          hasFiles: line.files !== undefined || line.presented !== undefined,
+          mentions: all || found.length > 0,
+        })
+      }
+      if (allowed) line = { ...line, summary: candidate }
+      else if (line.summary !== undefined) {
+        const { summary: _summary, ...rest } = line
+        line = rest
+      }
+    }
     if (lineOverflow(line) !== undefined) line = { ...line, overflow: true }
     const projected = projectRoomLine(room, line, { storage: true })
     if (projected !== line) line = { ...projected, eventSeq: undefined }
@@ -794,7 +826,7 @@ export function install(rt) {
       }
     }
     if (line.kind === undefined && typeof line.text === 'string') {
-      const stored = rt.sessionMentionRefs?.(line.eventSession ?? rt.sessionOfRoom(room), line.eventSeq)
+      const stored = layered ? undefined : rt.sessionMentionRefs?.(line.eventSession ?? rt.sessionOfRoom(room), line.eventSeq)
       const bots = line.botId === undefined ? room.members.map(rt.botOf).filter(Boolean) : Object.values(rt.state.bots)
       const text = line.botId === undefined ? line.text : stripToolCallTags(line.text)
       const labels = references?.flatMap(reference => reference.labels)
@@ -888,6 +920,7 @@ export function install(rt) {
       }
       return {
         ...who, text: record.text, time,
+        ...(typeof record.summary === 'string' && record.summary !== '' ? { summary: record.summary } : {}),
         ...mentions,
         roomSeq: record.seq,
         ...(record.duration === undefined ? {} : { duration: record.duration }),
@@ -7026,8 +7059,8 @@ export function install(rt) {
   // read `postedSeq` straight away), because this is the member-prompt path: the line must be
   // in `room.log` for the next member's prompt even if the book later refuses it. Only the
   // three gated paths below wait for the write before drawing.
-  const postInRound = (room, member, text, duration, claims, changes, route = roomVisible(), files = [], called) => {
-    say(room, { who: member.name, botId: member.id, text, route, ...(duration === undefined ? {} : { duration }), ...(claims === undefined ? {} : { claims }), ...(changes === undefined ? {} : { changes }), ...(files.length > 0 ? { presented: files } : {}) }, undefined, { called })
+  const postInRound = (room, member, text, duration, claims, changes, route = roomVisible(), files = [], called, keepFull = false) => {
+    say(room, { who: member.name, botId: member.id, text, route, ...(duration === undefined ? {} : { duration }), ...(claims === undefined ? {} : { claims }), ...(changes === undefined ? {} : { changes }), ...(files.length > 0 ? { presented: files } : {}) }, undefined, { called, keepFull })
     saveSoon()
     return room.seq
   }
@@ -8178,13 +8211,13 @@ export function install(rt) {
       let finishedTurn
       // Strictly zero-echo publishing: a Bot's speech body NEVER spawns new `call` edges
       // from `@Name` text. Delegations only enter via explicit `delegate_work` / `post_to_group`.
-      const publish = (body, completedSession, changes, { interim = false, presented = [] } = {}) => {
+      const publish = (body, completedSession, changes, { interim = false, presented = [], keepFull = false } = {}) => {
         const holdsResult = interim || hasPendingChildWork(slot.workId) || unreadChildResultsOf(slot.workId).length > 0
         const route = holdsResult
           ? roomVisible()
           : classifyBotGroupSpeech({ resultRef: slot.resultRef, activeCallId: slot.workId, askedBy: slot.by })
         const claims = body !== '' && completedSession ? claimsOf(completedSession, body, worked, (slot.explicitCalls?.size ?? 0) > 0) : undefined
-        const seq = postInRound(room, member, body, Date.now() - startedAt, claims, changes, route, presented, slot.explicitCalls)
+        const seq = postInRound(room, member, body, Date.now() - startedAt, claims, changes, route, presented, slot.explicitCalls, keepFull)
         posted.push(seq)
         if (!interim) externalResultSeq = seq
       }
@@ -8221,7 +8254,7 @@ export function install(rt) {
       }
       const reply = await roomTurn(
         room, member, session.id, { text, images: prompt.images, files: prompt.files, meta: prompt.meta }, slot.note ?? 'your turn', signal, round, slot, said,
-        line => publish(line, undefined, undefined, { interim: true }),
+        line => publish(line, undefined, undefined, { interim: true, keepFull: true }),
         onWork,
         (turnNumber) => { finishedTurn = turnNumber },
         ({ persisted = true } = {}) => {
@@ -8289,7 +8322,7 @@ export function install(rt) {
     } else if (reply?.answer) {
       const answerText = typeof reply.text === 'string' && !isPass(reply.text) ? reply.text : ''
       if (answerText !== '' || files.length > 0) {
-        posted.push(postInRound(room, member, answerText, Date.now() - startedAt, undefined, changes, roomVisible(), files, slot.explicitCalls))
+        posted.push(postInRound(room, member, answerText, Date.now() - startedAt, undefined, changes, roomVisible(), files, slot.explicitCalls, true))
       }
       slot.status = 'waiting-answer'
     } else if (reply?.approval) {
@@ -8302,7 +8335,7 @@ export function install(rt) {
       worked = true
       slot.worked = true
       if (final !== undefined || files.length > 0) {
-        publish(final ?? '', liveSession, changes, { interim: true, presented: files })
+        publish(final ?? '', liveSession, changes, { interim: true, presented: files, keepFull: true })
       }
       slot.status = 'working'
       say(room, { who: member.name, botId: member.id, kind: 'working' })
@@ -8824,7 +8857,7 @@ export function install(rt) {
           loggedSeq = say(room, { who: sender.name, botId: sender.id, kind: post.done ? 'done' : post.stopped ? 'stopped' : post.again ? 'cut' : 'resumed', text: '', ...(post.changes === undefined ? {} : { changes: post.changes }) })?.seq
         } else {
           const presented = presentedFiles(post.presented)
-          loggedSeq = say(room, { who: sender.name, botId: sender.id, text, exchangeId: post.exchangeId, ...(post.route ? { route: post.route } : {}), ...(post.files === undefined ? {} : { files: post.files }), ...(post.externalPost === true && post.fullText !== undefined ? { overflow: true } : {}), ...(presented.length > 0 ? { presented } : {}), ...(post.claims === undefined ? {} : { claims: post.claims }), ...(post.changes === undefined ? {} : { changes: post.changes }), ...(post.duration === undefined ? {} : { duration: post.duration }), session: true, ...(post.late !== true && post.progress !== true ? { openingPost: true } : {}) }, undefined, { externalPost: post.externalPost === true })?.seq
+          loggedSeq = say(room, { who: sender.name, botId: sender.id, text, exchangeId: post.exchangeId, ...(post.summary === undefined ? {} : { summary: post.summary }), ...(post.route ? { route: post.route } : {}), ...(post.files === undefined ? {} : { files: post.files }), ...(post.externalPost === true && post.fullText !== undefined ? { overflow: true } : {}), ...(presented.length > 0 ? { presented } : {}), ...(post.claims === undefined ? {} : { claims: post.claims }), ...(post.changes === undefined ? {} : { changes: post.changes }), ...(post.duration === undefined ? {} : { duration: post.duration }), session: true, ...(post.late !== true && post.progress !== true ? { openingPost: true } : {}) }, undefined, { externalPost: post.externalPost === true })?.seq
         }
         const postWithSeq = typeof loggedSeq === 'number' ? { ...post, logged: loggedSeq } : post
         if (namedExternalPost(postWithSeq) && Number.isInteger(loggedSeq)) {
@@ -9179,6 +9212,7 @@ export function install(rt) {
         ...(post.botId && post.exchangeId ? { exchangeId: post.exchangeId } : {}),
         ...(post.route ? { route: post.route } : {}),
         text,
+        ...(post.summary === undefined ? {} : { summary: post.summary }),
         ...(post.eventSeq === undefined ? {} : { eventSeq: post.eventSeq }),
         ...(post.eventSession === undefined ? {} : { eventSession: post.eventSession }),
         ...(typeof post.rpcId === 'string' && post.rpcId.trim() !== '' ? { rpcId: post.rpcId.trim() } : {}),
@@ -10203,8 +10237,11 @@ export function install(rt) {
   }
 
   async function postToRoom(room, sender, text, extra = {}, files = []) {
+    const split = splitLayeredReply(text)
+    if (split !== null) text = split.text
+    const summary = extra.keepFull === true || split === null ? undefined : split.summary
     text = rt.redactGroupVault?.(rt.sessionOfRoom(room), text, { storage: true }) ?? text
-    const { imOrigin, callerOrigin, called, externalInviteReply, ...postExtra } = extra
+    const { imOrigin, callerOrigin, called, externalInviteReply, keepFull: _keepFull, ...postExtra } = extra
     const stopGen = roomStopGen.get(room.id) ?? 0
     const presented = presentedFiles(postExtra.presented)
     if (presented.length > 0) postExtra.presented = presented
@@ -10250,7 +10287,7 @@ export function install(rt) {
           // The round must not go on as if the book had the line: draw only once it landed.
           // `record.seq` is the number this line took; it is the seq the caller reports, and it
           // is known even when the write later fails (which throws and reports nothing).
-          const record = appendLine(room, { who: sender.name, botId: sender.id, text: line, route: postExtra.route, ...(files.length > 0 ? { files } : {}), ...(postExtra.externalPost === true && Number.isInteger(postExtra.length) ? { overflow: true } : {}), ...(presented.length > 0 ? { presented } : {}), ...(postExtra.claims === undefined ? {} : { claims: postExtra.claims }), ...(postExtra.changes === undefined ? {} : { changes: postExtra.changes }), ...(postExtra.duration === undefined ? {} : { duration: postExtra.duration }), ...(postExtra.late !== true && postExtra.progress !== true ? { openingPost: true } : {}) }, undefined, { externalPost: postExtra.externalPost === true, called })
+          const record = appendLine(room, { who: sender.name, botId: sender.id, text: line, ...(summary === undefined ? {} : { summary }), route: postExtra.route, ...(files.length > 0 ? { files } : {}), ...(postExtra.externalPost === true && Number.isInteger(postExtra.length) ? { overflow: true } : {}), ...(presented.length > 0 ? { presented } : {}), ...(postExtra.claims === undefined ? {} : { claims: postExtra.claims }), ...(postExtra.changes === undefined ? {} : { changes: postExtra.changes }), ...(postExtra.duration === undefined ? {} : { duration: postExtra.duration }), ...(postExtra.late !== true && postExtra.progress !== true ? { openingPost: true } : {}) }, undefined, { externalPost: postExtra.externalPost === true, called })
           const write = lineWrites.get(lineWriteKey(room, record.seq)) ?? rt.ledger.written?.(bookOf(room.id))
           try {
             await write
@@ -10305,6 +10342,7 @@ export function install(rt) {
               botId: sender.id,
               name: sender.name,
               text,
+              ...(summary === undefined ? {} : { summary }),
               ...(files.length > 0 ? { files } : {}),
               logged: record.seq,
             }])
@@ -10333,6 +10371,7 @@ export function install(rt) {
               botId: sender.id,
               name: sender.name,
               text,
+              ...(summary === undefined ? {} : { summary }),
               ...(typeof loggedSeq === 'number' ? { logged: loggedSeq } : {}),
               ...(files.length > 0 ? { files } : {}),
             }
@@ -10373,6 +10412,7 @@ export function install(rt) {
         botId: sender.id,
         text: line,
         route: roomVisible(),
+        ...(summary === undefined ? {} : { summary }),
         ...(files.length > 0 ? { files } : {}),
         ...(presented.length > 0 ? { presented } : {}),
         ...(postExtra.claims === undefined ? {} : { claims: postExtra.claims }),
@@ -10443,6 +10483,7 @@ export function install(rt) {
           botId: sender.id,
           exchangeId,
           text: [text, ...files.map(fileLine)].filter(Boolean).join('\n'),
+          ...(summary === undefined ? {} : { summary }),
           route: postExtra.route,
           ...(files.length > 0 ? { files } : {}),
           ...(presented.length > 0 ? { presented } : {}),
@@ -10540,7 +10581,7 @@ export function install(rt) {
       if (rt.state.questions[sessionId] !== undefined || rt.state.views[sessionId] !== undefined) {
         keepExplicit = true
         if (!isPass(text) || hasFiles) {
-          await postToRoom(room, member, isPass(text) ? '' : text, { progress: true, quiet: true, route: roomVisible(), called: explicitCalls, ...delivered })
+          await postToRoom(room, member, isPass(text) ? '' : text, { progress: true, quiet: true, route: roomVisible(), called: explicitCalls, keepFull: true, ...delivered })
             .catch(error => rt.warn('ds-bot: question lead-in from %s failed: %s', member.name, error))
         }
         return
@@ -10553,7 +10594,7 @@ export function install(rt) {
       if (hasBg || hasChildrenAtEntry) {
         let progressSeq
         if (!isPass(text) || hasFiles) {
-          const postedProgress = await postToRoom(room, member, isPass(text) ? '' : text, { progress: true, quiet: true, route: roomVisible(), called: explicitCalls, ...delivered })
+          const postedProgress = await postToRoom(room, member, isPass(text) ? '' : text, { progress: true, quiet: true, route: roomVisible(), called: explicitCalls, keepFull: true, ...delivered })
             .catch(error => { rt.warn('ds-bot: background progress from %s failed: %s', member.name, error); return undefined })
           progressSeq = typeof postedProgress?.seq === 'number' ? postedProgress.seq : undefined
         }
@@ -10788,10 +10829,10 @@ export function install(rt) {
     const called = explicitCallsOf(info?.exchangeId)
     const running = [...rt.roomProgress.values()].find(round => round.roomId === room.id)
     if (running !== undefined) {
-      postInRound(room, member, text, undefined, undefined, undefined, roomVisible(), [], called)
+      postInRound(room, member, text, undefined, undefined, undefined, roomVisible(), [], called, true)
       return
     }
-    await postToRoom(room, member, text, { progress: true, quiet: true, route: roomVisible(), called })
+    await postToRoom(room, member, text, { progress: true, quiet: true, route: roomVisible(), called, keepFull: true })
   }
 
   const held = new Map()

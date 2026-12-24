@@ -142,6 +142,17 @@ function rowOnScreen(row) {
 
 export function highlightMessage(row, onClear) {
   highlights.get(row)?.()
+  // A jump or search hit can land inside collapsed details: open the layered bubbles in
+  // this row so the matched text is visible. A lazy bubble mounts its toggle only once
+  // near, so the recenter pass opens it then too.
+  const expandLayers = () => {
+    try {
+      for (const toggle of row.querySelectorAll?.('[data-bt-layer="collapsed"] [data-bt-layer-toggle]') ?? []) {
+        if (typeof toggle.click === 'function') toggle.click()
+      }
+    } catch {}
+  }
+  expandLayers()
   row.scrollIntoView({ block: 'center', behavior: 'instant' })
   row.classList.add(HIGHLIGHT_CLASS)
   let recenterObserver = null
@@ -156,6 +167,7 @@ export function highlightMessage(row, onClear) {
     stopRecenter()
     if (!rowOnScreen(row)) return
     recentered = true
+    expandLayers()
     row.scrollIntoView({ block: 'center', behavior: 'instant' })
   }
   if (typeof row.querySelector === 'function' && row.querySelector('[data-bt-lazy]')) {

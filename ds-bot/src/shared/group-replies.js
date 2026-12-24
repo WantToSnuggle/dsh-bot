@@ -103,6 +103,9 @@ export function stackReplies(replies) {
     if (reply.kind === 'working' && last?.reply.kind === 'working'
       && reply.botId !== undefined && reply.botId === last.reply.botId) return
     const texts = reply.kind === undefined && typeof reply.text === 'string' && reply.text !== '' ? [reply.text] : []
+    // A layered reply's summary lines up with its text entry; older rows leave it undefined.
+    const summary = reply.kind === undefined && texts.length > 0 && typeof reply.summary === 'string' && reply.summary.trim() !== '' ? reply.summary : undefined
+    const summaries = texts.length > 0 ? [summary] : []
     const refs = texts.length > 0 && reply.mentionRefs !== undefined ? [reply.mentionRefs] : undefined
     const files = reply.kind === undefined ? presentedFiles(reply.presented) : []
     if (reply.kind === undefined && last?.reply.kind === undefined && last?.reply.botId === reply.botId
@@ -112,6 +115,7 @@ export function stackReplies(replies) {
       if (texts.length > 0) last.mentionRefsByText?.push(refs?.[0] ?? null)
       if (texts.length > 0) last.mentionTimesByText.push(reply.time)
       last.texts.push(...texts)
+      last.summaries.push(...summaries)
       if (Number.isInteger(reply.roomSeq) && !last.roomSeqs.includes(reply.roomSeq)) last.roomSeqs.push(reply.roomSeq)
       // A path presented again keeps one card, with its last description and locator.
       if (files.length > 0) {
@@ -127,6 +131,7 @@ export function stackReplies(replies) {
       items.push({
         reply, index,
         texts,
+        summaries,
         roomSeqs: Number.isInteger(reply.roomSeq) ? [reply.roomSeq] : [],
         mentionTimesByText: texts.map(() => reply.time),
         ...(refs === undefined ? {} : { mentionRefsByText: refs }),

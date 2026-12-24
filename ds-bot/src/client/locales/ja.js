@@ -1971,6 +1971,7 @@ export const JA = {
   "DeepSeek Harness stopped before this turn finished": "このターンが完了する前に DeepSeek Harness が停止しました",
   "The team coordination service hit an error": "チーム連携サービスでエラーが発生しました",
   "{name} stopped: {reason}. {hint}": "{name} が停止しました: {reason}。{hint}",
+  "Show details": "詳細を表示",
   "Hide details": "詳細を隠す",
   "Check its model API key in Settings.": "設定でモデルの API キーを確認してください。",
   "Sign in to the DeepSeek account again.": "DeepSeek アカウントに再度サインインしてください。",

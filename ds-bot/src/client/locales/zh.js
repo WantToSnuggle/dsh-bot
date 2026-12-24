@@ -2067,6 +2067,7 @@ export const ZH = {
   'DeepSeek Harness stopped before this turn finished': 'DeepSeek Harness 中断，本轮未完成',
   'The team coordination service hit an error': '团队协调服务出错',
   '{name} stopped: {reason}. {hint}': '{name} 已停止：{reason}。{hint}',
+  'Show details': '展开详情',
   'Hide details': '收起详情',
   'Check its model API key in Settings.': '请在设置里检查该模型的 API Key。',
   'Sign in to the DeepSeek account again.': '请重新登录 DeepSeek 账号。',

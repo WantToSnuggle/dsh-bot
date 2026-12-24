@@ -1999,6 +1999,7 @@ export const ES = {
   'DeepSeek Harness stopped before this turn finished': 'DeepSeek Harness se detuvo antes de terminar este turno',
   'The team coordination service hit an error': 'El servicio de coordinación del equipo encontró un error',
   '{name} stopped: {reason}. {hint}': '{name} se detuvo: {reason}. {hint}',
+  'Show details': 'Mostrar detalles',
   'Hide details': 'Ocultar detalles',
   'Check its model API key in Settings.': 'Comprueba la clave API del modelo en Ajustes.',
   'Sign in to the DeepSeek account again.': 'Vuelve a iniciar sesión en la cuenta de DeepSeek.',

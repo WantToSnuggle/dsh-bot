@@ -87,6 +87,7 @@ const sameMentionBots = (a, b) => {
 }
 
 const sameBubbles = (a, b) => sameStringList(a.texts, b.texts)
+  && sameStringList(a.summaries, b.summaries)
   && a.selfId === b.selfId
   && a.actions === b.actions
   && a.streaming === b.streaming
@@ -116,7 +117,7 @@ const sameBubbles = (a, b) => sameStringList(a.texts, b.texts)
 // `fold`: past what a bubble folds (fold.js); `whole`: the last text is only the start
 // of its message (see useFold). `time` marks the bubbles' message below them; a caller
 // whose own head already shows one (the flat speaker line, the group name row) leaves it unset.
-export const Bubbles = memo(function Bubbles({ texts, roster, selfId, actions, streaming, sessionId, anchorSessionId, anchor = true, turn, messageId, msgKey, legacyMsgKeys, useUi, lead, mentions, lang, fold = FOLD_AT, whole, time, mentionTime = time, mentionTimesByText, mentionRefsByText, textInteractionSource }) {
+export const Bubbles = memo(function Bubbles({ texts, summaries, roster, selfId, actions, streaming, sessionId, anchorSessionId, anchor = true, turn, messageId, msgKey, legacyMsgKeys, useUi, lead, mentions, lang, fold = FOLD_AT, whole, time, mentionTime = time, mentionTimesByText, mentionRefsByText, textInteractionSource }) {
   const onClick = (event) => {
     const target = mentionTarget(event)
     if (target === null) return
@@ -143,6 +144,7 @@ export const Bubbles = memo(function Bubbles({ texts, roster, selfId, actions, s
       const last = index === cleaned.length - 1
       return h(Bubble, {
         key: index, text, index, first, last, roster, selfId, actions, sessionId, imageSessionId: anchorSessionId ?? sessionId, msgKey, legacyMsgKeys, mentions, fold, textInteractionSource, lang,
+        summary: Array.isArray(summaries) ? summaries[sourceIndex] : undefined,
         mentionTime: mentionTimesByText === undefined ? mentionTime : mentionTimesByText[sourceIndex],
         mentionRefs: mentionRefsByText?.[sourceIndex] ?? undefined,
         picked: msgKey ? reactions?.[index] ?? EMPTY_PICKED : EMPTY_PICKED,
@@ -187,6 +189,7 @@ const foldArea = (body, code, codeHead, actions) => (code === undefined ? body
     h(FoldCodeCopy, { code, actions })))
 
 const sameBubble = (a, b) => a.text === b.text
+  && a.summary === b.summary
   && a.index === b.index
   && a.first === b.first
   && a.last === b.last
@@ -211,8 +214,22 @@ const sameBubble = (a, b) => a.text === b.text
 
 // `lang` is compared in `sameBubble` to invalidate memoization on language switches;
 // `mdLabels()` is already content-addressed per language so Bubble reads it directly.
-const Bubble = memo(function Bubble({ text, index, first = true, last = true, roster, selfId, actions, sessionId, imageSessionId, msgKey, legacyMsgKeys, mentions, fold, picked, live, lead, whole, mentionTime, mentionRefs, textInteractionSource }) {
-  const { shown, folded, control, code, codeHead, shownMentionRefs } = useFold(text, { limit: fold, whole, live, mentionRefs })
+const Bubble = memo(function Bubble({ text, summary, index, first = true, last = true, roster, selfId, actions, sessionId, imageSessionId, msgKey, legacyMsgKeys, mentions, fold, picked, live, lead, whole, mentionTime, mentionRefs, textInteractionSource }) {
+  // A layered reply shows its summary until the user opens the details; streaming and
+  // messages without a summary keep showing the whole text.
+  const layered = !live && typeof summary === 'string' && summary.trim() !== ''
+  const [detailOpen, setDetailOpen] = useState(false)
+  useEffect(() => {
+    setDetailOpen(false)
+  }, [text, summary])
+  const collapsed = layered && !detailOpen
+  const displayText = collapsed ? summary.trim() : text
+  const { shown, folded, control, code, codeHead, shownMentionRefs } = useFold(displayText, {
+    limit: collapsed || layered ? FOLD_HUGE : fold,
+    whole: collapsed ? undefined : whole,
+    live,
+    mentionRefs: collapsed ? undefined : mentionRefs,
+  })
   const key = msgKey ? `${msgKey}:${index}` : undefined
   // `mdLabels()` is already content-addressed per language; reading it directly avoids
   // freezing labels at mount time for callers that do not pass `lang`, while `sameBubble`
@@ -265,10 +282,27 @@ const Bubble = memo(function Bubble({ text, index, first = true, last = true, ro
   useDismiss(toolsOpen, () => setToolsOpen(false), [row])
   const tapTools = (event) => {
     if (lazy) return
-    if (!noHover() || event.target instanceof Element && event.target.closest('a,button,input,textarea,select,pre,code,[role=button],[role=link]')) return
+    if (event.target instanceof Element && event.target.closest('a,button,input,textarea,select,pre,code,[role=button],[role=link]')) return
+    if (layered) {
+      let selected = ''
+      try { selected = window.getSelection?.()?.toString?.() ?? '' } catch {}
+      if (selected !== '') return
+      if (collapsed || !noHover()) { setDetailOpen(value => !value); return }
+    }
+    if (!noHover()) return
     setToolsOpen(value => !value)
   }
   const area = foldArea(body, code, codeHead, actions)
+  const layerToggle = layered && near
+    ? h('span', { className: 'bt-fold bt-layer' },
+      h('button', {
+        type: 'button',
+        className: 'bt-more',
+        'data-bt-layer-toggle': '',
+        'aria-expanded': collapsed ? 'false' : 'true',
+        onClick: () => setDetailOpen(value => !value),
+      }, collapsed ? t('Show details') : t('Hide details')))
+    : null
   return h('div', {
     ref: row,
     className: 'bt-msg',
@@ -284,6 +318,7 @@ const Bubble = memo(function Bubble({ text, index, first = true, last = true, ro
         ref: bubble,
         className: 'bt-bubble',
         'data-folded': folded || undefined,
+        'data-bt-layer': layered ? (collapsed ? 'collapsed' : 'open') : undefined,
         'data-bt-lazy': lazy ? '' : undefined,
         'data-bt-rendered': near ? '' : undefined,
         'aria-hidden': lazy ? 'true' : undefined,
@@ -291,9 +326,10 @@ const Bubble = memo(function Bubble({ text, index, first = true, last = true, ro
         style: lazy ? { height: size.height, width: size.width } : undefined,
       },
         near ? (control ? h('div', { className: 'bt-fold-body' }, area) : area) : null,
-        near ? control : null),
-      near ? h(ReplyGuide, { box: bubble, active: !live && !folded }) : null,
-      near && !live ? h(MessageTools, { text: folded ? text : shown, name: roster.byId[selfId]?.name ?? t('Bot'), sessionId, react: key ? emoji => actions.toggleReaction(msgKey, index, emoji, legacyMsgKeys) : undefined, actions, open: toolsOpen }) : null),
+        near ? control : null,
+        layerToggle),
+      near ? h(ReplyGuide, { box: bubble, active: !live && !collapsed && !folded }) : null,
+      near && !live ? h(MessageTools, { text: collapsed || folded ? text : shown, name: roster.byId[selfId]?.name ?? t('Bot'), sessionId, react: key ? emoji => actions.toggleReaction(msgKey, index, emoji, legacyMsgKeys) : undefined, actions, open: toolsOpen }) : null),
     picked.length ? h('div', { className: 'bt-reacts' }, picked.map(emoji => h('button', {
       key: emoji, type: 'button', className: 'bt-react', 'aria-label': t('Remove reaction {emoji}', { emoji }), onClick: () => actions.toggleReaction(msgKey, index, emoji, legacyMsgKeys),
     }, emoji))) : null)
@@ -722,7 +758,7 @@ export function claimLines(claims) {
   return lines
 }
 
-export function GroupMessage({ bot, text, texts = [text], files = [], openFile, room, sessionId, roster, actions, msgKey, legacyMsgKeys, useUi, whole, time, duration, claims, changes, locale, anchorSessionId, turn, messageId, messageIds, mentionRefs, mentionRefsByText, mentionTimesByText }) {
+export function GroupMessage({ bot, text, texts = [text], summaries, files = [], openFile, room, sessionId, roster, actions, msgKey, legacyMsgKeys, useUi, whole, time, duration, claims, changes, locale, anchorSessionId, turn, messageId, messageIds, mentionRefs, mentionRefsByText, mentionTimesByText }) {
   const safeBot = bot && typeof bot === 'object' ? bot : { id: '', name: t('a Bot'), color: 'gray' }
   const ref = useRef(null)
   useLayoutEffect(() => {
@@ -749,6 +785,8 @@ export function GroupMessage({ bot, text, texts = [text], files = [], openFile, 
   const fileList = presentedFiles(safeFiles).filter(file => file !== null && typeof file === 'object')
   const filesOnly = visibleTexts.length === 0 && fileList.length > 0
   const fileCards = fileList.length > 0 ? h(PresentedFiles, { files: fileList, openFile, actions }) : null
+  // Files are a deliverable the user acts on, so a message that presents any stays fully open.
+  const visibleSummaries = Array.isArray(summaries) && fileList.length === 0 ? summaries : undefined
   return h('div', { ref, className: 'bt-group-msg', 'data-bot-id': safeBot.id, ...messageAnchor(anchorSessionId, turn, 'response', messageId, messageIds) },
     h('span', { className: 'bt-group-name', style: flat ? undefined : { color: inkText(colorOf(safeBot)) } }, flat ? lead : null, safeBot.name,
       room?.admin === safeBot.id ? h('span', { className: 'bt-group-role' }, t('Admin')) : null,
@@ -757,7 +795,7 @@ export function GroupMessage({ bot, text, texts = [text], files = [], openFile, 
     filesOnly
       ? (flat ? fileCards : h('div', { className: 'bt-pfiles-row' }, lead, fileCards))
       : h(Fragment, null,
-        h(Bubbles, { texts: visibleTexts, roster, selfId: safeBot.id, actions, sessionId: quoteSession, anchorSessionId, anchor: anchorSessionId === undefined, msgKey, legacyMsgKeys, useUi, lead: flat ? null : lead, whole, mentionTime: time, mentionTimesByText, mentionRefsByText: mentionRefsByText ?? (mentionRefs === undefined ? undefined : [mentionRefs]), textInteractionSource: true }),
+        h(Bubbles, { texts: visibleTexts, summaries: visibleSummaries, roster, selfId: safeBot.id, actions, sessionId: quoteSession, anchorSessionId, anchor: anchorSessionId === undefined, msgKey, legacyMsgKeys, useUi, lead: flat ? null : lead, whole, mentionTime: time, mentionTimesByText, mentionRefsByText: mentionRefsByText ?? (mentionRefs === undefined ? undefined : [mentionRefs]), textInteractionSource: true }),
         fileCards),
     changes === undefined ? null : h(ChangesCard, { changes, actions }),
     claimLines(claims).map(line => h('div', { key: line.kind + line.text, className: `bt-claim bt-claim-${line.kind}`, role: 'status', title: line.detail ?? undefined }, line.text)))
@@ -1397,6 +1435,7 @@ const sameLegacyKeyList = (a, b) => {
 const sameGroupMessageProps = (a, b) => a.bot === b.bot
   && a.text === b.text
   && a.texts === b.texts
+  && a.summaries === b.summaries
   && a.files === b.files
   && a.openFile === b.openFile
   && a.room === b.room
@@ -1442,6 +1481,7 @@ const MemoGroupPostRow = memo(function GroupPostRow({ row, sessionId, roster, ac
     bot: poster,
     text: row.file ? stripLongNote(row.text) : row.text,
     texts: row.texts,
+    summaries: Array.isArray(row.summaries) ? row.summaries : (typeof row.summary === 'string' ? [row.summary] : undefined),
     files: row.presented ?? row.files,
     openFile,
     room: roster?.roomsById?.[sessionId],

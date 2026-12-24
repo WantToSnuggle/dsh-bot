@@ -360,6 +360,27 @@ test('offscreen unsettled and legacy-preview rows defer their subscriptions unti
   live.unmount()
   assert.equal(timers.size, 0, 'unmounting the near row clears its poller timer')
 
+  // While the round is still open, progress rows keep the full text even if they carry a summary.
+  const layeredLive = mount(api.GroupReplies, props(parts, {
+    callId: 'call-live',
+    done: false,
+    content: '',
+    actions: {
+      roomProgress: async () => [{ callId: 'call-live', replies: [{ botId: 'writer', text: 'Summary\n\nFull detail', summary: 'Summary' }], speaking: [] }],
+      openGroupActivity() {},
+    },
+  }))
+  await flush()
+  placeholder = find(layeredLive.tree, node => node.props?.className === 'bt-group-replies-placeholder')
+  assert.ok(placeholder)
+  observers.at(-1).emit(placeholder.props.ref.current, true)
+  await flush()
+  const streamingMessage = find(layeredLive.tree, item => item.type === parts.GroupMessage)
+  assert.ok(streamingMessage)
+  assert.equal(streamingMessage.props.summaries, undefined, 'live progress keeps the full text')
+  layeredLive.unmount()
+  assert.equal(timers.size, 0)
+
   // Legacy compressed-preview result: no groupRelayReplies call while offscreen.
   let recoveryCalls = 0
   const previewActions = {
@@ -432,5 +453,29 @@ test('a settled open range does not refetch when the quiet scope activates, but 
   mounted.rerender({ ...base, roster: { ...roster, revision: 2 } })
   await flush()
   assert.equal(calls.length, 2, 'a new roster revision still refreshes the quiet range')
+  mounted.unmount()
+})
+
+test('row summaries line up with their reply texts and legacy rows carry none', async () => {
+  const { api, mount } = await loadGroupReplies({ defaultRect: NEAR_RECT })
+  api.settledRows.clear()
+  const parts = makeParts()
+  const actions = {
+    roomProgress: async () => [],
+    groupRows: async () => ({
+      rows: [
+        { botId: 'writer', text: 'Summary line\n\nDetail line', summary: 'Summary line' },
+        { botId: 'writer', text: 'Older plain reply' },
+      ],
+      open: false,
+      active: false,
+    }),
+  }
+  const mounted = mount(api.GroupReplies, props(parts, { content: [{ type: 'text', text: JSON.stringify({ from: 40, to: 42 }) }], actions }))
+  await flush()
+  const message = find(mounted.tree, item => item.type === parts.GroupMessage)
+  assert.ok(message)
+  assert.deepEqual(Array.from(message.props.texts), ['Summary line\n\nDetail line', 'Older plain reply'])
+  assert.deepEqual(Array.from(message.props.summaries), ['Summary line', undefined])
   mounted.unmount()
 })

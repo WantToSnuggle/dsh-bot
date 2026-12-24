@@ -1,0 +1,535 @@
+import assert from 'node:assert/strict'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { createRequire } from 'node:module'
+import { tmpdir } from 'node:os'
+import { dirname, join } from 'node:path'
+import { test } from 'node:test'
+import { setTimeout as delay } from 'node:timers/promises'
+import { fileURLToPath } from 'node:url'
+import { runInNewContext } from 'node:vm'
+import React, { act, createElement as h } from 'react'
+import ReactDOM from 'react-dom'
+import { createRoot } from 'react-dom/client'
+import { build } from 'esbuild'
+import { createRuntime } from '../index.js'
+import { addressedToUser, layerBotReply, needsUserAttention, splitLayeredReply, summaryAllowed } from '../src/shared/reply-layers.js'
+import { stackReplies } from '../src/shared/group-replies.js'
+import { highlightMessage } from '../src/client/message-jump.js'
+import { fakeContext } from './fake-ctx.js'
+import { afterRound, loopTurn } from './relay-rows.js'
+
+const PLUGIN = dirname(dirname(fileURLToPath(import.meta.url)))
+const { JSDOM } = createRequire(join(process.env.DSH_HARNESS ?? join(PLUGIN, '..', 'deepseek-harness'), 'package.json'))('jsdom')
+
+const LAYERED = '<summary>3 项测试通过，耗时 2.1 秒。</summary>\n<detail>## 详情\n\n- npm test: 3 passed\n- 关键文件：src/host/groups.js\n\n```js\nconst n = 3\n```</detail>'
+const SUMMARY = '3 项测试通过，耗时 2.1 秒。'
+const CLEAN = '3 项测试通过，耗时 2.1 秒。\n\n## 详情\n\n- npm test: 3 passed\n- 关键文件：src/host/groups.js\n\n```js\nconst n = 3\n```'
+
+test('splitLayeredReply parses summary + detail, tolerates markup and keeps every character', () => {
+  assert.deepEqual(splitLayeredReply(LAYERED), { summary: SUMMARY, detail: CLEAN.slice(SUMMARY.length + 2), text: CLEAN })
+  // CRLF, case-insensitive markers, and an empty line between the two blocks all parse.
+  assert.deepEqual(
+    splitLayeredReply('<SUMMARY>结论</SUMMARY>\r\n\r\n<Detail>全文 42%</Detail>'),
+    { summary: '结论', detail: '全文 42%', text: '结论\n\n全文 42%' },
+  )
+  // A detail that quotes the closing tag inside code is cut at the last closing tag, not the first.
+  const quoted = '<summary>Done</summary>\n<detail>Example:\n```\n<detail>x</detail>\n```\nstill here</detail>'
+  const parsedQuoted = splitLayeredReply(quoted)
+  assert.equal(parsedQuoted.summary, 'Done')
+  assert.ok(parsedQuoted.detail.includes('<detail>x</detail>'))
+  assert.ok(parsedQuoted.detail.endsWith('still here'))
+  // A reply cut off before its closing tag keeps the detail it has.
+  const cut = splitLayeredReply('<summary>部分结果</summary>\n<detail>第一段，还在输出')
+  assert.deepEqual(cut, { summary: '部分结果', detail: '第一段，还在输出', text: '部分结果\n\n第一段，还在输出' })
+  // Text after the last closing tag is appended to the detail instead of being dropped.
+  const tail = splitLayeredReply('<summary>S</summary>\n<detail>D</detail>\n尾注')
+  assert.equal(tail.detail, 'D\n尾注')
+})
+
+test('splitLayeredReply rejects anything that is not the exact layered shape', () => {
+  for (const raw of [
+    '',
+    '普通回复，没有标签',
+    '这里是约定格式：<summary>示例</summary><detail>示例</detail>',
+    '```\n<summary>示例</summary><detail>示例</detail>\n```',
+    '<summary>没有详情</summary>',
+    '<summary>S</summary>\n正文在标签外',
+    '<detail>只有详情</detail><summary>S</summary>',
+    '<summary>   </summary><detail>D</detail>',
+    '<summary>S</summary><detail>   </detail>',
+    '<summary>未闭合<detail>D</detail>',
+    null,
+    42,
+  ]) {
+    assert.equal(splitLayeredReply(raw), null, `expected fallback for ${JSON.stringify(raw)}`)
+  }
+  assert.equal(layerBotReply('普通回复').text, '普通回复')
+  assert.equal(layerBotReply('普通回复').summary, undefined)
+})
+
+test('summaryAllowed keeps user-action, blocker, mention and file replies expanded', () => {
+  assert.equal(summaryAllowed({ summary: SUMMARY, text: CLEAN }), true)
+  assert.equal(summaryAllowed({ summary: SUMMARY, text: CLEAN, hasFiles: true }), false)
+  assert.equal(summaryAllowed({ summary: SUMMARY, text: CLEAN, mentions: true }), false)
+  assert.equal(summaryAllowed({ summary: '部署失败：端口 3000 被占用', text: CLEAN }), false)
+  assert.equal(summaryAllowed({ summary: '❌ 构建失败', text: CLEAN }), false)
+  assert.equal(summaryAllowed({ summary: '需要你确认是否覆盖配置', text: CLEAN }), false)
+  assert.equal(summaryAllowed({ summary: 'Waiting for your approval to continue', text: CLEAN }), false)
+  assert.equal(summaryAllowed({ summary: '要现在开始吗？', text: CLEAN }), false)
+  assert.equal(needsUserAttention(SUMMARY), false)
+  assert.equal(addressedToUser('@用户 请看结果'), true)
+  assert.equal(addressedToUser('@all please review'), true)
+  assert.equal(addressedToUser('@everyone'), true)
+  assert.equal(addressedToUser('邮箱 a@b.com 已发送'), false)
+  assert.equal(summaryAllowed({ summary: SUMMARY, text: '@用户 请看结果' }), false)
+  // A layered reply whose summary is rejected still loses the tags; the reader gets the full text.
+  assert.deepEqual(layerBotReply(LAYERED, { hasFiles: true }), { text: CLEAN })
+  assert.deepEqual(layerBotReply(LAYERED, { keepFull: true }), { text: CLEAN })
+  assert.deepEqual(layerBotReply(LAYERED), { text: CLEAN, summary: SUMMARY })
+  // A truncated detail is never lost either: tags are stripped and the text stays whole.
+  assert.deepEqual(layerBotReply('<summary>部分</summary>\n<detail>还没写完'), { text: '部分\n\n还没写完', summary: '部分' })
+})
+
+test('stackReplies lines up summaries with texts and leaves older rows without one', () => {
+  const items = stackReplies([
+    { botId: 'b', text: 'First full', summary: 'First', time: 1 },
+    { botId: 'b', text: 'Plain old line', time: 2 },
+    { botId: 'c', text: 'Other bot', summary: '  ', time: 3 },
+  ])
+  assert.equal(items.length, 2)
+  assert.deepEqual(items[0].texts, ['First full', 'Plain old line'])
+  assert.deepEqual(items[0].summaries, ['First', undefined])
+  assert.deepEqual(items[1].texts, ['Other bot'])
+  assert.deepEqual(items[1].summaries, [undefined])
+})
+
+const seed = () => ({
+  version: 1,
+  mainBotIds: ['a'],
+  bots: {
+    a: { id: 'a', name: 'Chief', role: 'Admin', sessionId: 'a', createdAt: 1 },
+    b: { id: 'b', name: 'Writer', role: 'Writer', sessionId: 'b', createdAt: 2 },
+  },
+  rooms: {
+    r1: {
+      id: 'r1',
+      name: 'Ops',
+      members: ['a', 'b'],
+      mode: 'admin',
+      admin: 'a',
+      named: true,
+      sessions: { a: 'ga', b: 'gb' },
+      log: [],
+      seq: 0,
+      seen: {},
+    },
+  },
+  agents: {},
+  exchanges: [],
+  exchangeTurns: {},
+  questions: {},
+  prefs: {},
+  revision: 0,
+})
+
+async function startHost(t) {
+  const agents = new Map()
+  const agent = (id) => {
+    if (!agents.has(id)) {
+      const nextTurn = []
+      const nextStep = []
+      const inbox = {
+        nextTurn,
+        nextStep,
+        remove: id => [nextStep, nextTurn].some(list => {
+          const i = list.findIndex(message => message.id === id)
+          if (i === -1) return false
+          list.splice(i, 1)
+          return true
+        }),
+      }
+      agents.set(id, { session: { id }, inbox, followup: message => nextTurn.push(message), steer: message => nextStep.push(message), cancel() {} })
+    }
+    return agents.get(id)
+  }
+  const home = mkdtempSync(join(tmpdir(), 'ds-bot-reply-layers-'))
+  const state = seed()
+  state.mainBotIds.push('d')
+  state.bots.d = { id: 'd', name: 'Outside', role: 'Admin', sessionId: 'd', createdAt: 5 }
+  const ctx = fakeContext()
+  Object.assign(ctx, {
+    llm: { listProviders: () => [], listModels: async () => [], resolveModelInfo: async () => ({}) },
+    workspaceRegistry: { get: () => undefined, resolveByPath: async () => undefined, create: async () => ({ id: 'w1' }), archiveSession: async () => {} },
+    sessionController: { create: async () => ({ sessionId: 's1' }), resolveAgent: async id => ({ agent: agent(id) }), selectModel: async () => {} },
+    sessionTitle: { rename: async () => {} },
+    sessions: { flush: async () => {} },
+  })
+  writeFileSync(join(home, 'state.json'), JSON.stringify(state))
+  const rt = createRuntime(ctx, { home })
+  await rt.load()
+  t.after(async () => {
+    await ctx.dispose?.()
+    rt.coordDb?.close?.()
+    rmSync(home, { recursive: true, force: true })
+  })
+  let seq = 0
+  let round = 0
+  const emit = (id, type, data) => {
+    const event = { type, seq: ++seq, data }
+    for (const listener of ctx.listeners.get('session/event') ?? []) {
+      if (listener.length >= 2) listener({ id }, event)
+    }
+  }
+  const tool = (name, args, id, extra) => rt.teamTools.find(entry => entry.name === name).execute(args, { agent: { id }, ...extra })
+  const next = id => agent(id).inbox.nextStep[0] ?? agent(id).inbox.nextTurn[0]
+  const post = (message, options) => tool('post_to_group', { group: 'Ops', message, ...options }, 'd')
+  const run = (message = next('r1')) => {
+    assert.ok(message, 'a group post was queued')
+    agent('r1').inbox.remove(message.id)
+    emit('r1', 'user/message', message)
+    return tool('group_relay', {}, 'r1', { callId: `round-${++round}`, signal: new AbortController().signal })
+      .then(value => afterRound(rt, 'r1', value))
+  }
+  const begin = id => {
+    const message = next(id)
+    assert.ok(message, `expected a delivery to ${id}`)
+    agent(id).inbox.remove(message.id)
+    emit(id, 'turn/start', { turn: 1 })
+    emit(id, 'user/message', message)
+  }
+  const finish = (id, reply) => {
+    if (typeof reply === 'string') emit(id, 'assistant/message', { message: { content: [{ type: 'text', text: reply }] } })
+    const reason = typeof reply === 'string' ? { kind: 'completed' } : reply
+    emit(id, 'turn/end', { turn: 1, reason })
+  }
+  return { rt, tool, next, post, run, begin, finish }
+}
+
+const waitFor = async (ready) => {
+  for (let i = 0; i < 200; i += 1) {
+    if (ready()) return
+    await loopTurn()
+  }
+  assert.fail('Timed out waiting for group delivery')
+}
+
+test('host stores clean full text plus summary, searches the detail, and keeps plain rows unchanged', async (t) => {
+  const host = await startHost(t)
+  const { rt } = host
+  rt.ledger.open('group-r1')
+  rt.ledger.append('group-r1', { event: 'anchor', id: 'anchor-1', from: 'r1', time: Date.now() })
+  const room = rt.roomOf('r1')
+  const sender = rt.botOf('d')
+  // A visible post into a room that already has a live anchor is written straight to the ledger.
+  const post = (text, extra = {}) => rt.postToRoom(room, sender, text, { route: { kind: 'visible' }, externalPost: true, ...extra })
+  const receipt = await post(LAYERED)
+  assert.equal(typeof receipt?.seq, 'number')
+  const record = rt.ledger.records('group-r1').find(item => item.text === CLEAN)
+  assert.ok(record, 'layered post reached the ledger')
+  assert.equal(record.summary, SUMMARY)
+  assert.ok(!record.text.includes('<summary>') && !record.text.includes('<detail>'))
+  const [row] = rt.groupRows('r1', record.seq, record.seq)
+  assert.equal(row.text, CLEAN)
+  assert.equal(row.summary, SUMMARY)
+  // Search hits inside the detail and returns the full text to show in the hit detail panel.
+  const hits = rt.groupSearch('r1', 'src/host/groups.js')
+  assert.equal(hits.results[0].text, CLEAN)
+
+  await post('An older plain reply with no markers.')
+  const plain = rt.groupRows('r1', 1).find(item => item.text === 'An older plain reply with no markers.')
+  assert.ok(plain)
+  assert.equal('summary' in plain, false)
+  const plainRecord = rt.ledger.records('group-r1').find(item => item.seq === plain.roomSeq)
+  assert.equal('summary' in plainRecord, false)
+
+  // Exceptions: replies that @mention someone, ask the user, or report a blocker keep the full text.
+  await post('<summary>请 @Writer 复核。</summary>\n<detail>@Writer 看下 12.5% 这个数字。</detail>')
+  const mentionRecord = rt.ledger.records('group-r1').find(item => item.text === '请 @Writer 复核。\n\n@Writer 看下 12.5% 这个数字。')
+  assert.ok(mentionRecord)
+  assert.equal(mentionRecord.summary, undefined)
+  assert.equal(mentionRecord.mentionRefs?.length, 2)
+  for (const ref of mentionRecord.mentionRefs) {
+    assert.equal(mentionRecord.text.slice(ref.start, ref.end), '@Writer', 'mention offsets follow the cleaned text')
+  }
+  await post('<summary>部署失败：端口被占用</summary>\n<detail>详细日志见下。</detail>')
+  const blockedRecord = rt.ledger.records('group-r1').find(item => item.text === '部署失败：端口被占用\n\n详细日志见下。')
+  assert.ok(blockedRecord)
+  assert.equal(blockedRecord.summary, undefined)
+  await post('<summary>需要你确认是否覆盖配置？</summary>\n<detail>两个选项：是 / 否。</detail>')
+  const asksRecord = rt.ledger.records('group-r1').find(item => item.text === '需要你确认是否覆盖配置？\n\n两个选项：是 / 否。')
+  assert.ok(asksRecord)
+  assert.equal(asksRecord.summary, undefined)
+  await post('<summary>发给大家看一下 @all</summary>\n<detail>详情 99.9%。</detail>')
+  const allRecord = rt.ledger.records('group-r1').find(item => item.text === '发给大家看一下 @all\n\n详情 99.9%。')
+  assert.ok(allRecord)
+  assert.equal(allRecord.summary, undefined)
+  // A full-length reply that carries files stays fully expanded even when its summary is allowed.
+  await post(LAYERED, { presented: [{ path: 'report.md' }] })
+  const fileRecord = rt.ledger.records('group-r1').filter(item => item.text?.includes('src/host/groups.js')).at(-1)
+  assert.ok(fileRecord?.presented?.length > 0)
+  assert.equal(fileRecord.summary, undefined)
+})
+
+test('host member turn streams full interim text, collapses the final reply, and teaches the convention in the prompt', async (t) => {
+  const host = await startHost(t)
+  const { rt } = host
+  await host.post('@Writer Report the test results.')
+  const round = host.run()
+  await waitFor(() => host.next('gb'))
+  const prompt = host.next('gb').content[0].text
+  assert.match(prompt, /Reply with your message for the group, no name prefix/)
+  assert.match(prompt, /<summary>\.\.\.<\/summary>/)
+  assert.match(prompt, /<detail>\.\.\.<\/detail>/)
+  host.begin('gb')
+  const waiter = [...rt.roomWaiters.values()].find(item => item.botId === 'b')
+  assert.ok(waiter, 'Writer turn registered its room waiter')
+  // Interim narration (streaming) is published verbatim and never collapsed.
+  waiter.say('<summary>正在跑测试</summary>\n<detail>Streaming interim body 17/42</detail>')
+  host.finish('gb', '<summary>3 项测试通过，耗时 2.1 秒。</summary>\n<detail>npm test 输出：3 passed，0 failed。</detail>')
+  await round
+  const rows = rt.groupRows('r1', 1)
+  const interim = rows.find(row => row.text?.includes('Streaming interim body 17/42'))
+  assert.ok(interim, 'interim line reached the room')
+  assert.equal(interim.summary, undefined, 'streaming interim text stays full')
+  assert.equal(interim.text, '正在跑测试\n\nStreaming interim body 17/42')
+  const final = rows.find(row => row.text?.includes('npm test 输出：3 passed，0 failed。'))
+  assert.ok(final, 'final reply reached the room')
+  assert.equal(final.summary, '3 项测试通过，耗时 2.1 秒。')
+  assert.equal(final.text, '3 项测试通过，耗时 2.1 秒。\n\nnpm test 输出：3 passed，0 failed。')
+})
+
+// ---------------------------------------------------------------------------
+// Client rendering of layered bubbles (real React + JSDOM)
+
+const cellsBundle = await build({
+  stdin: {
+    contents: "export * from './cells.js'\nexport { rowSearchText } from '../client/lazy-render.js'\nexport { default as React } from 'react'\n",
+    resolveDir: fileURLToPath(new URL('../src/client/', import.meta.url)),
+  },
+  bundle: true,
+  format: 'cjs',
+  platform: 'node',
+  write: false,
+  external: ['react', 'react-dom', '@deepseek-ai/dsh-client-ui-primitives'],
+})
+const cellsSource = cellsBundle.outputFiles[0].text
+
+const writer = { id: 'b', name: 'Writer', color: 'blue' }
+const room = { id: 'r1', name: 'Ops', members: ['a', 'b'], admin: 'a' }
+const roster = { bots: [writer], byId: { b: writer }, rooms: [room], roomsById: { r1: room }, prefs: {}, revision: 1 }
+
+async function clientEnv(t) {
+  const dom = new JSDOM('<!doctype html><html><body><div id="mount"></div></body></html>', { url: 'http://localhost/' })
+  const win = dom.window
+  win.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} })
+  win.ResizeObserver = class { observe() {} unobserve() {} disconnect() {} }
+  win.IntersectionObserver = class { observe() {} unobserve() {} disconnect() {} }
+  win.requestAnimationFrame = cb => setTimeout(() => cb(performance.now()), 0)
+  win.cancelAnimationFrame = id => clearTimeout(id)
+  const globalKeys = ['window', 'document', 'navigator', 'Element', 'HTMLElement', 'SVGElement', 'Node', 'MutationObserver', 'ResizeObserver', 'IntersectionObserver', 'Event', 'MouseEvent', 'getComputedStyle', 'requestAnimationFrame', 'cancelAnimationFrame', 'IS_REACT_ACT_ENVIRONMENT']
+  const saved = new Map(globalKeys.map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]))
+  Object.defineProperties(globalThis, Object.fromEntries(Object.entries({
+    window: win,
+    document: win.document,
+    navigator: win.navigator,
+    Element: win.Element,
+    HTMLElement: win.HTMLElement,
+    SVGElement: win.SVGElement,
+    Node: win.Node,
+    MutationObserver: win.MutationObserver,
+    ResizeObserver: win.ResizeObserver,
+    IntersectionObserver: win.IntersectionObserver,
+    Event: win.Event,
+    MouseEvent: win.MouseEvent,
+    getComputedStyle: win.getComputedStyle.bind(win),
+    requestAnimationFrame: win.requestAnimationFrame,
+    cancelAnimationFrame: win.cancelAnimationFrame,
+    IS_REACT_ACT_ENVIRONMENT: true,
+  }).map(([key, value]) => [key, { configurable: true, writable: true, value }])))
+  const copied = []
+  const actions = {
+    openSession() {},
+    toggleReaction() {},
+    quote() {},
+    reportError() {},
+    openFile() {},
+    revealFolder() {},
+    browserOpenUrl() {},
+  }
+  const module = { exports: {} }
+  runInNewContext(cellsSource, {
+    module,
+    exports: module.exports,
+    window: win,
+    document: win.document,
+    navigator: win.navigator,
+    Element: win.Element,
+    HTMLElement: win.HTMLElement,
+    SVGElement: win.SVGElement,
+    Node: win.Node,
+    MutationObserver: win.MutationObserver,
+    ResizeObserver: win.ResizeObserver,
+    IntersectionObserver: win.IntersectionObserver,
+    getComputedStyle: win.getComputedStyle.bind(win),
+    requestAnimationFrame: win.requestAnimationFrame,
+    cancelAnimationFrame: win.cancelAnimationFrame,
+    localStorage: win.localStorage,
+    location: win.location,
+    URL,
+    URLSearchParams,
+    setTimeout,
+    clearTimeout,
+    queueMicrotask,
+    performance,
+    Promise,
+    console,
+    require: (name) => {
+      if (name === 'react') return React
+      if (name === 'react-dom') return ReactDOM
+      if (name === '@deepseek-ai/dsh-client-ui-primitives') {
+        return {
+          MarkdownText: ({ text }) => h('div', { className: 'md-stub' }, text, h('button', { type: 'button', className: 'md-btn' }, 'md')),
+          writeClipboard: async text => { copied.push(text); return true },
+        }
+      }
+      throw new Error(`unexpected require ${name}`)
+    },
+  })
+  const mountPoint = win.document.getElementById('mount')
+  const root = createRoot(mountPoint)
+  t.after(async () => {
+    await act(async () => { root.unmount() })
+    for (const [key, desc] of saved) {
+      if (desc === undefined) delete globalThis[key]
+      else Object.defineProperty(globalThis, key, desc)
+    }
+    win.close()
+  })
+  return { api: module.exports, win, document: win.document, mountPoint, root, actions, copied }
+}
+
+const DETAIL_TEXT = 'Detail marker: src/host/groups.js line 42, 17/42 passed'
+const FULL_TEXT = `Result: 17/42 passed.\n\n${DETAIL_TEXT}`
+const SHORT_SUMMARY = 'Result: 17/42 passed.'
+const groupProps = (env, over = {}) => ({
+  bot: writer,
+  text: FULL_TEXT,
+  texts: [FULL_TEXT],
+  summaries: [SHORT_SUMMARY],
+  files: [],
+  room,
+  sessionId: 'r1',
+  roster,
+  actions: env.actions,
+  time: 1000,
+  anchorSessionId: 'r1',
+  turn: 2,
+  messageId: 'line:7',
+  ...over,
+})
+
+test('layered group bubble shows the summary first, toggles details, and copies the full text', async (t) => {
+  const env = await clientEnv(t)
+  const { api, document, root } = env
+  await act(async () => { root.render(h(api.GroupMessage, groupProps(env))) })
+  const bubble = () => document.querySelector('.bt-bubble')
+  const toggle = () => document.querySelector('[data-bt-layer-toggle]')
+  assert.ok(bubble())
+  assert.equal(bubble().getAttribute('data-bt-layer'), 'collapsed')
+  assert.equal(bubble().hasAttribute('data-folded'), false)
+  assert.ok(bubble().textContent.includes(SHORT_SUMMARY))
+  assert.ok(!bubble().textContent.includes('Detail marker'))
+  assert.ok(toggle())
+  assert.equal(toggle().getAttribute('aria-expanded'), 'false')
+  assert.equal(toggle().textContent, 'Show details')
+
+  // Copy from the message toolbar copies the whole reply, not only the summary.
+  const more = [...document.querySelectorAll('.bt-tools button')].find(button => button.getAttribute('aria-haspopup') === 'menu')
+  assert.ok(more, 'message toolbar is available')
+  await act(async () => { more.dispatchEvent(new env.win.MouseEvent('click', { bubbles: true })) })
+  const copy = [...document.querySelectorAll('[role="menuitem"]')].find(item => /^Copy$/.test(item.textContent))
+  assert.ok(copy, 'copy action is in the menu')
+  await act(async () => { copy.dispatchEvent(new env.win.MouseEvent('click', { bubbles: true })) })
+  assert.deepEqual(env.copied, [FULL_TEXT])
+
+  // The toggle button expands and collapses, and clicking the bubble does the same.
+  await act(async () => { toggle().dispatchEvent(new env.win.MouseEvent('click', { bubbles: true })) })
+  assert.equal(bubble().getAttribute('data-bt-layer'), 'open')
+  assert.equal(toggle().getAttribute('aria-expanded'), 'true')
+  assert.equal(toggle().textContent, 'Hide details')
+  assert.ok(bubble().textContent.includes('Detail marker'))
+  assert.ok(!bubble().hasAttribute('data-folded'))
+  await act(async () => { toggle().dispatchEvent(new env.win.MouseEvent('click', { bubbles: true })) })
+  assert.equal(bubble().getAttribute('data-bt-layer'), 'collapsed')
+  assert.ok(!bubble().textContent.includes('Detail marker'))
+  await act(async () => { bubble().dispatchEvent(new env.win.MouseEvent('click', { bubbles: true })) })
+  assert.equal(bubble().getAttribute('data-bt-layer'), 'open')
+  await act(async () => { bubble().dispatchEvent(new env.win.MouseEvent('click', { bubbles: true })) })
+  assert.equal(bubble().getAttribute('data-bt-layer'), 'collapsed')
+
+  // Clicking an interactive element inside the bubble never toggles the layer.
+  await act(async () => { bubble().dispatchEvent(new env.win.MouseEvent('click', { bubbles: true })) })
+  const mdButton = document.querySelector('.md-btn')
+  assert.ok(mdButton)
+  await act(async () => { mdButton.dispatchEvent(new env.win.MouseEvent('click', { bubbles: true })) })
+  assert.equal(bubble().getAttribute('data-bt-layer'), 'open')
+})
+
+test('old replies without a summary, file replies, and streaming text stay fully visible', async (t) => {
+  const env = await clientEnv(t)
+  const { api, document, root } = env
+  // Old row: no summaries field.
+  await act(async () => { root.render(h(api.GroupMessage, groupProps(env, { summaries: undefined }))) })
+  assert.ok(document.querySelector('.bt-bubble').textContent.includes('Detail marker'))
+  assert.equal(document.querySelector('[data-bt-layer]'), null)
+  assert.equal(document.querySelector('[data-bt-layer-toggle]'), null)
+
+  // A reply presenting a file stays fully open even if a summary somehow reached it.
+  await act(async () => {
+    root.render(h(api.GroupMessage, groupProps(env, { files: [{ path: 'report.md' }] })))
+  })
+  assert.ok(document.querySelector('.bt-bubble').textContent.includes('Detail marker'))
+  assert.equal(document.querySelector('[data-bt-layer]'), null)
+  assert.equal(document.querySelector('[data-bt-layer-toggle]'), null)
+  assert.ok(document.body.textContent.includes('report.md'))
+
+  // Streaming shows the full text while live; once settled the same text folds to its summary.
+  await act(async () => {
+    root.render(h(api.Bubbles, {
+      texts: [FULL_TEXT], summaries: [SHORT_SUMMARY], roster, selfId: 'b', actions: env.actions,
+      streaming: true, sessionId: 'r1', anchorSessionId: 'r1', mentionTime: 1000,
+    }))
+  })
+  const liveBubble = () => document.querySelector('.bt-bubble')
+  assert.ok(liveBubble().textContent.includes('Detail marker'), 'streaming text is shown in full')
+  assert.equal(document.querySelector('[data-bt-layer]'), null)
+  assert.equal(document.querySelector('[data-bt-layer-toggle]'), null)
+  await act(async () => {
+    root.render(h(api.Bubbles, {
+      texts: [FULL_TEXT], summaries: [SHORT_SUMMARY], roster, selfId: 'b', actions: env.actions,
+      streaming: false, sessionId: 'r1', anchorSessionId: 'r1', mentionTime: 1000,
+    }))
+  })
+  assert.ok(liveBubble().textContent.includes(SHORT_SUMMARY))
+  assert.ok(!liveBubble().textContent.includes('Detail marker'), 'settled reply collapses to the summary')
+  assert.equal(liveBubble().getAttribute('data-bt-layer'), 'collapsed')
+  assert.ok(document.querySelector('[data-bt-layer-toggle]'))
+})
+
+test('search finds detail text while collapsed and a jump opens the bubble', async (t) => {
+  const env = await clientEnv(t)
+  const { api, document, root } = env
+  await act(async () => { root.render(h(api.GroupMessage, groupProps(env))) })
+  const row = document.querySelector('.bt-group-msg')
+  assert.equal(document.querySelector('.bt-bubble').getAttribute('data-bt-layer'), 'collapsed')
+  assert.ok(api.rowSearchText(row).includes('Detail marker: src/host/groups.js'), 'search text still holds the full reply')
+  let scrolled = 0
+  row.scrollIntoView = () => { scrolled += 1 }
+  await act(async () => {
+    highlightMessage(row)
+    await delay(0)
+  })
+  assert.equal(document.querySelector('.bt-bubble').getAttribute('data-bt-layer'), 'open')
+  assert.ok(document.querySelector('.bt-bubble').textContent.includes('Detail marker'))
+  assert.ok(scrolled >= 1, 'the opened row is scrolled into view')
+})
