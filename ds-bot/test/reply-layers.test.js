@@ -65,6 +65,7 @@ const B1_CONCISE = [
   '0 exceptions',
   'Exception: None',
   'No tests failed',
+  '九种拒绝场景（面向用户/全体、摘要阻塞、正文阻塞、提问、需用户处理、空白摘要、长文 `file` 附件、`presented` 文件交付）',
 ]
 
 test('splitLayeredReply parses summary + detail, tolerates markup and keeps every character', () => {
@@ -262,6 +263,35 @@ test('summaryAllowed keeps unresolved failures live and negated user actions con
   assert.equal(needsUserAttention('部署失败：端口 3000 被占用'), true)
   assert.equal(needsUserAttention('Tests: 2 failed'), true)
   assert.equal(needsUserAttention('Uncaught exception in main'), true)
+})
+
+test('summaryAllowed ignores 、-enclosed enumeration labels without excusing real user requests', () => {
+  const summary = '这是长回复测试的规范重写版：已补齐分层并重新提交。'
+  const enumLine = '九种拒绝场景（面向用户/全体、摘要阻塞、正文阻塞、提问、需用户处理、空白摘要、长文 `file` 附件、`presented` 文件交付）'
+  const text = `${summary}\n\n${enumLine}`
+  assert.equal(needsUserAttention(enumLine), false)
+  assert.equal(summaryAllowed({ summary, text }), true)
+  assert.deepEqual(layerBotReply(`<summary>${summary}</summary>\n<detail>${enumLine}</detail>`), { text, summary })
+  assert.equal(needsUserAttention('枚举项包括：提问、需你确认、需用户处理、待你处理、等你回复、后续步骤。'), false)
+
+  // Real requests aimed at the user still stay expanded, whether standalone or in ordinary prose.
+  for (const request of ['需要用户处理', '需要你确认', '请确认', '待用户处理', '等待你回复']) {
+    assert.equal(needsUserAttention(request), true, `expected expanded for ${request}`)
+    assert.equal(summaryAllowed({ summary, text: `${summary}\n\n${request}` }), false, `expected summaryAllowed false for ${request}`)
+  }
+  for (const prose of [
+    '配置已生成，下一步需要用户处理。',
+    '配置已生成，需要你确认后生效。',
+    '前置说明，需用户处理，后续说明。',
+    '前置说明：需用户处理、后续步骤。',
+    '前置说明、需用户处理。',
+    '需用户处理、后续步骤。',
+  ]) {
+    assert.equal(summaryAllowed({ summary, text: `${summary}\n\n${prose}` }), false, `expected non-enumeration request to stay expanded: ${prose}`)
+  }
+  // Summary text itself is subject to the same distinction.
+  assert.equal(summaryAllowed({ summary: '步骤包括：提问、需用户处理、空白摘要。', text: '正文详情完整保留。' }), true)
+  assert.equal(summaryAllowed({ summary: '下一步需要用户处理。', text: '正文详情完整保留。' }), false)
 })
 
 const hasLoneSurrogate = (s) => {

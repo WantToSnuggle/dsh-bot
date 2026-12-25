@@ -130,9 +130,22 @@ const ASKS_USER = /(?:需要|请|待|等待|等)\s*(?:你|您)|(?:需要|需|待
 const QUESTION_TAIL = /[?？]\s*$/
 const QUESTION_CUE = /\b(?:you|your|which|whether|should i|shall i|do you|would you|could you|can you|okay|ok|proceed|continue|confirm|decide|choose|select)\b|请问|请选|是否|要不要|能否|可否|可以吗|好吗|行吗|选哪|选.+还是|怎么(?:选|处理|办)|如何(?:处理|选择)|你(?:选|要|想|希望|决定|确认|同意|看|觉得)|您(?:选|要|想|希望|决定|确认|同意|看|觉得)|(?:吗|么)\s*[?？]?\s*$/i
 const ADDRESSES_USER = /(?:^|[\s(（[【，,、：:；;])@(?:用户|用户方|你|您|user|you|everyone|all|所有人|全体成员|全体)(?=$|[\s,，.。:：;；!！?？)）\]】])/i
+const ASKS_USER_SCAN = new RegExp(ASKS_USER.source, 'gi')
 const NEGATED_NEED = /无需|不需要|不需|无须/g
 const withoutNegatedNeed = text => text.replace(NEGATED_NEED, match => ' '.repeat(match.length))
-const asksUser = text => ASKS_USER.test(withoutNegatedNeed(text))
+const ENUM_TAIL = /^[^，,。；;：:！!？?\n、]{0,24}、/
+const asksUser = (text) => {
+  const masked = withoutNegatedNeed(text)
+  for (const match of masked.matchAll(ASKS_USER_SCAN)) {
+    const before = masked.slice(0, match.index).trimEnd()
+    const after = masked.slice(match.index + match[0].length)
+    // Items enclosed by 、 ("提问、需用户处理、空白摘要") are labels, even when the match is only
+    // the item's opening words (e.g. "等你" inside "等你回复"); real requests lack that enclosure.
+    if (before.endsWith('、') && ENUM_TAIL.test(after)) continue
+    return true
+  }
+  return false
+}
 
 export const addressedToUser = text => typeof text === 'string' && ADDRESSES_USER.test(text)
 
