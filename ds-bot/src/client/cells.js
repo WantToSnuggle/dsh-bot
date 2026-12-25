@@ -761,40 +761,294 @@ function SpeakerHead({ bot, time }) {
 }
 
 const CHAIN_BREAK_SEL = '.bt-group-msg, .bt-umsg, .bt-urow, [data-bt-flow-kind=user], [data-bt-flow-kind=command-input], .bt-q-inline, .bt-event, .bt-time-sep, .bt-new-sep, .bt-part-line, .bt-btw-card, .bt-learn-card'
-export function syncGroupChains(flow) {
-  const items = [...flow.querySelectorAll(CHAIN_BREAK_SEL)]
+
+const isGroupMessage = node => Boolean(node?.classList?.contains?.('bt-group-msg'))
+
+function chainItemsWithin(root) {
+  if (!root || root.nodeType !== 1) return []
+  const items = typeof root.querySelectorAll === 'function' ? [...root.querySelectorAll(CHAIN_BREAK_SEL)] : []
+  if (typeof root.matches === 'function' && root.matches(CHAIN_BREAK_SEL)) items.unshift(root)
+  return items
+}
+
+function lastChainItemWithin(root) {
+  if (!root || root.nodeType !== 1) return null
+  if (typeof root.querySelectorAll === 'function') {
+    const items = root.querySelectorAll(CHAIN_BREAK_SEL)
+    if (items.length > 0) return items[items.length - 1]
+  }
+  return typeof root.matches === 'function' && root.matches(CHAIN_BREAK_SEL) ? root : null
+}
+
+function firstChainItemWithin(root) {
+  if (!root || root.nodeType !== 1) return null
+  if (typeof root.matches === 'function' && root.matches(CHAIN_BREAK_SEL)) return root
+  return typeof root.querySelector === 'function' ? root.querySelector(CHAIN_BREAK_SEL) : null
+}
+
+function previousChainItem(el, flow) {
+  let node = el
+  while (node && node !== flow) {
+    for (let sibling = node.previousElementSibling; sibling; sibling = sibling.previousElementSibling) {
+      const found = lastChainItemWithin(sibling)
+      if (found) return found
+    }
+    const parent = node.parentElement
+    if (!parent || parent === flow) return null
+    if (parent.matches?.(CHAIN_BREAK_SEL)) return parent
+    node = parent
+  }
+  return null
+}
+
+function nextChainItem(el, flow) {
+  let node = el
+  let first = true
+  while (node && node !== flow) {
+    if (first && typeof node.querySelector === 'function') {
+      const nested = node.querySelector(CHAIN_BREAK_SEL)
+      if (nested) return nested
+    }
+    first = false
+    for (let sibling = node.nextElementSibling; sibling; sibling = sibling.nextElementSibling) {
+      const found = firstChainItemWithin(sibling)
+      if (found) return found
+    }
+    node = node.parentElement
+    if (!node || node === flow) return null
+  }
+  return null
+}
+
+function applyGroupChain(curr, prev, next, turns) {
+  if (!isGroupMessage(curr)) return
+  const botId = curr.dataset.botId
+  const chainPrev = Boolean(botId && isGroupMessage(prev) && prev.dataset.botId === botId)
+  const chainNext = Boolean(botId && isGroupMessage(next) && next.dataset.botId === botId)
+  if (chainPrev) curr.dataset.chainPrev = ''; else delete curr.dataset.chainPrev
+  if (chainNext) curr.dataset.chainNext = ''; else delete curr.dataset.chainNext
+  // Only stamp host ancestors when the turn wrapper is missing `data-bt-group-key`
+  // (avoid O(M^2) full-scroller queries across every existing message on each append).
+  let turn = curr.closest('[data-bt-group-key]')
+  if (!turn) {
+    syncHostAncestors(curr)
+    turn = curr.closest('[data-bt-group-key]')
+  }
+  if (!turn) return
+  if (turns) {
+    turns.add(turn)
+    return
+  }
+  if (chainPrev) turn.dataset.btChainPrev = ''; else delete turn.dataset.btChainPrev
+  if (chainNext) turn.dataset.btChainNext = ''; else delete turn.dataset.btChainNext
+}
+
+function stampTurnChain(turn) {
+  if (!turn || typeof turn.querySelectorAll !== 'function') return
+  let last = null
+  for (const msg of turn.querySelectorAll('.bt-group-msg')) {
+    if (msg.closest?.('[data-bt-group-key]') === turn) last = msg
+  }
+  if (!last) return
+  if (last.dataset.chainPrev !== undefined) turn.dataset.btChainPrev = ''; else delete turn.dataset.btChainPrev
+  if (last.dataset.chainNext !== undefined) turn.dataset.btChainNext = ''; else delete turn.dataset.btChainNext
+}
+
+function syncChainItems(items) {
   for (let i = 0; i < items.length; i += 1) {
-    const curr = items[i]
-    if (!curr.classList.contains('bt-group-msg')) continue
-    const prev = items[i - 1]
-    const next = items[i + 1]
-    const botId = curr.dataset.botId
-    const chainPrev = Boolean(botId && prev?.classList.contains('bt-group-msg') && prev.dataset.botId === botId)
-    const chainNext = Boolean(botId && next?.classList.contains('bt-group-msg') && next.dataset.botId === botId)
-    if (chainPrev) curr.dataset.chainPrev = ''; else delete curr.dataset.chainPrev
-    if (chainNext) curr.dataset.chainNext = ''; else delete curr.dataset.chainNext
-    // Only stamp host ancestors when the turn wrapper is missing `data-bt-group-key`
-    // (avoid O(M^2) full-scroller queries across every existing message on each append).
-    let turn = curr.closest('[data-bt-group-key]')
-    if (!turn) {
-      syncHostAncestors(curr)
-      turn = curr.closest('[data-bt-group-key]')
-    }
-    if (turn) {
-      if (chainPrev) turn.dataset.btChainPrev = ''; else delete turn.dataset.btChainPrev
-      if (chainNext) turn.dataset.btChainNext = ''; else delete turn.dataset.btChainNext
-    }
+    applyGroupChain(items[i], items[i - 1], items[i + 1])
   }
 }
 
-const pendingFlows = new WeakSet()
-function scheduleGroupChains(flow) {
-  if (!flow || pendingFlows.has(flow)) return
-  pendingFlows.add(flow)
+export function syncGroupChains(flow) {
+  if (!flow || typeof flow.querySelectorAll !== 'function') return
+  syncChainItems([...flow.querySelectorAll(CHAIN_BREAK_SEL)])
+}
+
+// Watched flows update only the inserted/removed chain-break items and their immediate
+// neighbors; the initial scan is the only full flow query.
+const chainStates = new WeakMap()
+
+function scheduleChainFlush(state) {
+  if (state.scheduled) return
+  state.scheduled = true
   queueMicrotask(() => {
-    pendingFlows.delete(flow)
-    if (flow.isConnected !== false) syncGroupChains(flow)
+    state.scheduled = false
+    flushChainState(state)
   })
+}
+
+function noteChainMutations(state, records) {
+  if (chainStates.get(state.flow) !== state) return
+  if (state.flow.isConnected === false) {
+    try { state.observer?.disconnect() } catch { /* observer already disposed */ }
+    chainStates.delete(state.flow)
+    return
+  }
+  let changed = false
+  for (const record of records) {
+    if (record.type !== 'childList') continue
+    for (const node of record.addedNodes) {
+      for (const item of chainItemsWithin(node)) {
+        state.added.add(item)
+        changed = true
+      }
+    }
+    for (const node of record.removedNodes) {
+      for (const item of chainItemsWithin(node)) {
+        state.removed.add(item)
+        changed = true
+      }
+    }
+  }
+  if (changed) scheduleChainFlush(state)
+}
+
+function initializeChainState(flow) {
+  const Observer = globalThis.MutationObserver
+  if (typeof Observer !== 'function' || !flow || flow.nodeType !== 1
+    || typeof flow.querySelectorAll !== 'function' || typeof flow.contains !== 'function') return null
+  const items = [...flow.querySelectorAll(CHAIN_BREAK_SEL)]
+  syncChainItems(items)
+  const state = {
+    flow,
+    observer: null,
+    links: new WeakMap(),
+    tracked: new Set(items),
+    added: new Set(),
+    removed: new Set(),
+    dirtyMessages: new Set(),
+    scheduled: false,
+  }
+  for (let i = 0; i < items.length; i += 1) {
+    state.links.set(items[i], { prev: items[i - 1] ?? null, next: items[i + 1] ?? null })
+  }
+  try {
+    const observer = new Observer(records => noteChainMutations(state, records))
+    observer.observe(flow, { childList: true, subtree: true })
+    state.observer = observer
+  } catch {
+    return null
+  }
+  chainStates.set(flow, state)
+  return state
+}
+
+function flushChainState(state) {
+  const flow = state.flow
+  if (chainStates.get(flow) !== state) return
+  if (flow.isConnected === false) {
+    try { state.observer?.disconnect() } catch { /* observer already disposed */ }
+    chainStates.delete(flow)
+    return
+  }
+  const relink = new Set()
+  const affected = new Set()
+  const removed = [...state.removed]
+  state.removed.clear()
+  for (const item of removed) {
+    const link = state.links.get(item)
+    const tracked = state.tracked.has(item)
+    if (tracked && link) {
+      if (link.prev && flow.contains(link.prev)) relink.add(link.prev)
+      if (link.next && flow.contains(link.next)) relink.add(link.next)
+    }
+    if (flow.contains(item)) {
+      if (tracked) relink.add(item)
+    } else if (tracked) {
+      state.tracked.delete(item)
+      state.links.delete(item)
+    }
+  }
+  const added = [...state.added]
+  state.added.clear()
+  for (const item of added) {
+    if (!flow.contains(item)) continue
+    state.tracked.add(item)
+    relink.add(item)
+  }
+  const dirty = [...state.dirtyMessages]
+  state.dirtyMessages.clear()
+  for (const item of dirty) {
+    if (!item || !flow.contains(item) || !isGroupMessage(item)) continue
+    state.tracked.add(item)
+    relink.add(item)
+  }
+  const queue = [...relink]
+  const queued = new Set(queue)
+  const processed = new Set()
+  while (queue.length > 0) {
+    const item = queue.pop()
+    if (!item || processed.has(item) || !flow.contains(item)) continue
+    processed.add(item)
+    const prev = previousChainItem(item, flow)
+    const next = nextChainItem(item, flow)
+    state.links.set(item, { prev, next })
+    state.tracked.add(item)
+    for (const [neighbor, side] of [[prev, 'next'], [next, 'prev']]) {
+      if (!neighbor) continue
+      state.tracked.add(neighbor)
+      const neighborLink = state.links.get(neighbor)
+      if (neighborLink) neighborLink[side] = item
+      else if (!processed.has(neighbor) && !queued.has(neighbor)) {
+        queued.add(neighbor)
+        queue.push(neighbor)
+      }
+      if (isGroupMessage(neighbor)) affected.add(neighbor)
+    }
+    if (isGroupMessage(item)) affected.add(item)
+  }
+  for (const item of dirty) {
+    if (!item || !flow.contains(item) || !isGroupMessage(item)) continue
+    affected.add(item)
+    const link = state.links.get(item)
+    if (link?.prev && isGroupMessage(link.prev)) affected.add(link.prev)
+    if (link?.next && isGroupMessage(link.next)) affected.add(link.next)
+  }
+  const turns = new Set()
+  for (const curr of affected) {
+    if (!flow.contains(curr)) continue
+    const link = state.links.get(curr)
+    if (!link) continue
+    applyGroupChain(curr, link.prev, link.next, turns)
+  }
+  for (const turn of turns) stampTurnChain(turn)
+}
+
+const pendingChainFlows = new WeakMap()
+function scheduleGroupChains(flow, message) {
+  if (!flow) return
+  const realFlow = typeof flow.nodeType === 'number' && typeof flow.contains === 'function' && typeof flow.querySelectorAll === 'function'
+  if (!realFlow) {
+    if (pendingChainFlows.has(flow)) return
+    pendingChainFlows.set(flow, null)
+    queueMicrotask(() => {
+      pendingChainFlows.delete(flow)
+      if (flow.isConnected !== false) syncGroupChains(flow)
+    })
+    return
+  }
+  let pending = pendingChainFlows.get(flow)
+  if (!pending) {
+    pending = new Set()
+    pendingChainFlows.set(flow, pending)
+    queueMicrotask(() => {
+      if (pendingChainFlows.get(flow) !== pending) return
+      pendingChainFlows.delete(flow)
+      if (flow.isConnected === false) return
+      let state = chainStates.get(flow)
+      if (!state) state = initializeChainState(flow)
+      if (!state) {
+        syncGroupChains(flow)
+        return
+      }
+      for (const item of pending) {
+        if (item) state.dirtyMessages.add(item)
+      }
+      flushChainState(state)
+    })
+  }
+  if (message) pending.add(message)
 }
 
 // One Bot message inside a group chat: avatar, name (with its group role), when it ran
@@ -825,8 +1079,8 @@ export function GroupMessage({ bot, text, texts = [text], summaries, files = [],
     syncHostAncestors(el)
     const flow = el.closest('[data-bt-flow]')
     if (!flow) return undefined
-    scheduleGroupChains(flow)
-    return () => scheduleGroupChains(flow)
+    scheduleGroupChains(flow, el)
+    return () => scheduleGroupChains(flow, el)
   }, [safeBot.id])
   const lead = useMemo(
     () => h('button', { type: 'button', className: 'bt-lead', 'aria-label': t("Open {name}'s chat", { name: safeBot.name }), onClick: () => safeBot.id && actions.openSession(safeBot.id) },

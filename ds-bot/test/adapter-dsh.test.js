@@ -321,3 +321,105 @@ test('installDshAdapter stamps and clears data-bt-column on DSH column/scrollBod
     stop()
   }
 })
+
+test('scheduled group chains update neighborhoods incrementally instead of rescanning the flow', async () => {
+  const env = loadAdapterEnv()
+  const { document } = env.dom.window
+  const { GroupMessage } = env.exports
+  const flow = document.createElement('div')
+  flow.setAttribute('data-bt-flow', '')
+  document.body.appendChild(flow)
+  const scan = flow.querySelectorAll.bind(flow)
+  let fullScans = 0
+  flow.querySelectorAll = (selector) => {
+    if (String(selector).includes('.bt-group-msg')) fullScans += 1
+    return scan(selector)
+  }
+  const appendTurn = (key, botId, className = 'bt-group-msg') => {
+    const turn = document.createElement('div')
+    turn.setAttribute('data-bt-group-key', key)
+    const msg = document.createElement('div')
+    msg.className = className
+    if (botId !== undefined) msg.dataset.botId = botId
+    turn.appendChild(msg)
+    flow.appendChild(turn)
+    return { turn, msg }
+  }
+  const mount = (msg, botId) => {
+    GroupMessage({
+      bot: { id: botId, name: botId },
+      text: 'hi',
+      room: { id: 'r1' },
+      roster: { prefs: {}, byId: {} },
+      actions: { openSession() {} },
+    })
+    env.refs.at(-1).current = msg
+    return env.layoutEffects.pop()()
+  }
+
+  const a1 = appendTurn('a1', 'a')
+  const a2 = appendTurn('a2', 'a')
+  const b1 = appendTurn('b1', 'b')
+  const cleanupA2 = mount(a2.msg, 'a')
+  await flushMicrotasks()
+  assert.equal(fullScans, 1)
+  assert.equal(a1.msg.dataset.chainNext, '')
+  assert.equal(a1.turn.dataset.btChainNext, '')
+  assert.equal(a2.msg.dataset.chainPrev, '')
+  assert.equal(a2.turn.dataset.btChainPrev, '')
+
+  const a3 = document.createElement('div')
+  a3.setAttribute('data-bt-group-key', 'a3')
+  const a3msg = document.createElement('div')
+  a3msg.className = 'bt-group-msg'
+  a3msg.dataset.botId = 'a'
+  a3.appendChild(a3msg)
+  flow.insertBefore(a3, b1.turn)
+  const cleanupA3 = mount(a3msg, 'a')
+  await flushMicrotasks()
+  assert.equal(fullScans, 1, 'mounting one group message must not rescan the flow')
+  assert.equal(a2.msg.dataset.chainNext, '')
+  assert.equal(a2.turn.dataset.btChainNext, '')
+  assert.equal(a3msg.dataset.chainPrev, '')
+  assert.equal(a3.dataset.btChainPrev, '')
+  assert.equal(b1.msg.dataset.chainPrev, undefined)
+
+  const card = document.createElement('div')
+  card.className = 'bt-q-inline'
+  flow.insertBefore(card, a3)
+  await flushMicrotasks()
+  assert.equal(fullScans, 1)
+  assert.equal(a2.msg.dataset.chainNext, undefined)
+  assert.equal(a2.turn.dataset.btChainNext, undefined)
+  assert.equal(a3msg.dataset.chainPrev, undefined)
+  assert.equal(a3.dataset.btChainPrev, undefined)
+
+  card.remove()
+  await flushMicrotasks()
+  assert.equal(fullScans, 1)
+  assert.equal(a2.msg.dataset.chainNext, '')
+  assert.equal(a2.turn.dataset.btChainNext, '')
+  assert.equal(a3msg.dataset.chainPrev, '')
+  assert.equal(a3.dataset.btChainPrev, '')
+
+  a3.remove()
+  cleanupA3()
+  await flushMicrotasks()
+  assert.equal(fullScans, 1, 'unmounting one group message must not rescan the flow')
+  assert.equal(a2.msg.dataset.chainNext, undefined)
+  assert.equal(a2.turn.dataset.btChainNext, undefined)
+  assert.equal(a2.turn.dataset.btChainPrev, '')
+  assert.equal(b1.msg.dataset.chainPrev, undefined)
+
+  cleanupA2()
+  a2.msg.dataset.botId = 'b'
+  mount(a2.msg, 'b')
+  await flushMicrotasks()
+  assert.equal(fullScans, 1)
+  assert.equal(a2.msg.dataset.chainPrev, undefined)
+  assert.equal(a2.msg.dataset.chainNext, '')
+  assert.equal(a2.turn.dataset.btChainPrev, undefined)
+  assert.equal(a2.turn.dataset.btChainNext, '')
+  assert.equal(b1.msg.dataset.chainPrev, '')
+  assert.equal(b1.turn.dataset.btChainPrev, '')
+})
