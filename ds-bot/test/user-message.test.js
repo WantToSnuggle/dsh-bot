@@ -364,3 +364,20 @@ test('plugin user-message Copy masks tokens, URL passwords, and PEM keys by defa
   assert.equal(clipboardWrites[1].includes(urlPass), false, 'Copy keeps unrevealed URL password masked')
   assert.equal(clipboardWrites[1].includes(pemBody), false, 'Copy keeps unrevealed PEM masked')
 })
+
+test('a malformed long mention label stays plain text instead of becoming an unbreakable chip', () => {
+  const props = {
+    sessionId: 'room', interactive: true, actions: { openSession() {} },
+    useRoster: select => select(roster),
+  }
+  const label = 'Writer'
+  const raw = `@${label} ${lines(60)}`
+  const normal = current.BotMention({ ...props, node: { data: { botId: 'b', label } }, raw: `@${label}` })
+  assert.equal(normal.type, 'button')
+  assert.equal(normal.props.className, 'bt-umention')
+  assert.equal(normal.children[1], label)
+  const malformed = current.BotMention({ ...props, node: { data: { botId: 'b', label: raw.slice(1) } }, raw })
+  assert.equal(malformed, raw, 'an overlong label falls back to the raw wrapping text')
+  const missing = current.BotMention({ ...props, node: { data: { botId: 'b' } }, raw })
+  assert.equal(missing, raw, 'a node without a string label stays plain text')
+})

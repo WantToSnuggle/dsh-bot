@@ -174,10 +174,16 @@ function UserText({ text, fullText, fullSecrets, revealedSecrets, onToggleSecret
 export function BotMention({ node, raw, interactive, sessionId, useRoster, actions }) {
   const bot = useRoster(roster => mentionableBots(roster, sessionId).find(item => item.id === node.data.botId))
   if (!bot) return raw
+  // A mention label is one spelling of the Bot's name. A longer node is malformed:
+  // drawing it as a nowrap chip lets one unbreakable inline-flex button outgrow the
+  // bubble and push the whole message off screen, so keep it as wrapping plain text.
+  const label = typeof node.data.label === 'string' ? node.data.label : ''
+  const longest = Math.max(bot.name.length, ...(bot.mentionNames ?? []).map(entry => entry.name?.length ?? 0))
+  if (label.length === 0 || label.length > longest) return raw
   const mark = h(BotMark, { bot, size: 16 })
   return interactive
-    ? h('button', { type: 'button', className: 'bt-umention', title: `@${bot.name}`, onClick: () => actions.openSession(bot.id) }, mark, node.data.label)
-    : h('span', { className: 'bt-umention', 'data-static': '', title: `@${bot.name}` }, mark, node.data.label)
+    ? h('button', { type: 'button', className: 'bt-umention', title: `@${bot.name}`, onClick: () => actions.openSession(bot.id) }, mark, label)
+    : h('span', { className: 'bt-umention', 'data-static': '', title: `@${bot.name}` }, mark, label)
 }
 
 const MAX_EARLIER_IMAGES = 64

@@ -85547,8 +85547,11 @@ function UserText({ text, fullText, fullSecrets, revealedSecrets, onToggleSecret
 function BotMention({ node, raw, interactive, sessionId, useRoster, actions }) {
   const bot = useRoster((roster) => mentionableBots(roster, sessionId).find((item) => item.id === node.data.botId));
   if (!bot) return raw;
+  const label = typeof node.data.label === "string" ? node.data.label : "";
+  const longest = Math.max(bot.name.length, ...(bot.mentionNames ?? []).map((entry) => entry.name?.length ?? 0));
+  if (label.length === 0 || label.length > longest) return raw;
   const mark2 = (0, import_react72.createElement)(BotMark, { bot, size: 16 });
-  return interactive ? (0, import_react72.createElement)("button", { type: "button", className: "bt-umention", title: `@${bot.name}`, onClick: () => actions.openSession(bot.id) }, mark2, node.data.label) : (0, import_react72.createElement)("span", { className: "bt-umention", "data-static": "", title: `@${bot.name}` }, mark2, node.data.label);
+  return interactive ? (0, import_react72.createElement)("button", { type: "button", className: "bt-umention", title: `@${bot.name}`, onClick: () => actions.openSession(bot.id) }, mark2, label) : (0, import_react72.createElement)("span", { className: "bt-umention", "data-static": "", title: `@${bot.name}` }, mark2, label);
 }
 var MAX_EARLIER_IMAGES = 64;
 var earlierImageCache = /* @__PURE__ */ new Map();
