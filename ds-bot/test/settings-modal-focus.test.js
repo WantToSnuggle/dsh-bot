@@ -393,10 +393,8 @@ test('Two-phase Escape preserves plugin-mode DSH Modal layering and SettingsTour
       ))
     })
 
-    // Going on to the pages for the first time starts SettingsTour; the input alone does not.
+    // The settings pages are open on first open, so SettingsTour starts with them.
     renderTour(false)
-    assert.equal(dom.window.document.querySelector('.bt-tour-card'), null)
-    act(() => { dom.window.document.querySelector('.bt-intent-go').click() })
     await act(async () => { await new Promise(resolve => setTimeout(resolve, 30)) })
     assert.ok(dom.window.document.querySelector('.bt-tour-card'), 'SettingsTour auto-starts on first open')
     assert.equal(Boolean(sibling.inert), true, 'SettingsTour marks non-settings body siblings inert')
@@ -518,9 +516,8 @@ test('ShortcutsDialog traps Tab/Shift+Tab, blocks SettingsTour ArrowRight/ArrowL
   })
 
   try {
-    // 1. Open the settings pages -> SettingsTour auto-starts at step 1 and marks background inert.
+    // 1. Open Settings -> the pages are shown and SettingsTour auto-starts at step 1, marking background inert.
     renderAll()
-    act(() => { dom.window.document.querySelector('.bt-intent-go').click() })
     await act(async () => { await new Promise(resolve => setTimeout(resolve, 30)) })
     const initialStep = dom.window.document.querySelector('.bt-tour-count')?.textContent?.trim()
     assert.ok(initialStep && initialStep.startsWith('1 /'), `tour starts at step 1 (got ${initialStep})`)

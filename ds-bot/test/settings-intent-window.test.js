@@ -106,7 +106,7 @@ const DARK_16 = () => ({ items: [{ id: 'color-mode', value: 'dark' }, { id: 'fon
 test('one sentence becomes rows, one Enter saves them together, and Undo takes them back', async () => {
   const ui = await open({ plan: DARK_16 })
   assert.equal(ui.phase(), 'idle')
-  assert.equal(ui.$('.bt-settings'), null, 'the pages are not laid out behind the input')
+  assert.ok(ui.$('.bt-settings'), 'the settings pages open with the input')
   await ui.type('dark, bigger text')
   await ui.enter()
   assert.equal(ui.phase(), 'plan')
@@ -118,9 +118,22 @@ test('one sentence becomes rows, one Enter saves them together, and Undo takes t
   await ui.enter()
   assert.deepEqual(ui.saved, [{ appearance: { mode: 'dark', fontSize: 16 } }])
   assert.equal(ui.phase(), 'done')
-  await ui.click('.bt-intent-drop button')
+  await ui.click('.bt-intent-said button')
   assert.deepEqual(ui.prefs().appearance, { mode: 'light', fontSize: 14 })
-  assert.equal(ui.$('.bt-intent-drop button'), null)
+  assert.equal(ui.$('.bt-intent-said button'), null)
+})
+
+test('opening Settings shows its pages directly under the input', async () => {
+  const ui = await open()
+  assert.equal(ui.$('.bt-intent').dataset.entry, 'pages')
+  assert.ok(ui.$('.bt-intent').hasAttribute('data-pages'))
+  assert.ok(ui.$('.bt-settings'), 'the settings window is laid out on open')
+  assert.ok(ui.$('.bt-settings-main'), 'the settings page is visible')
+  assert.ok(ui.$('.bt-settings-page'), 'the page content is rendered')
+  assert.ok(ui.$('.bt-settings-nav .bt-settings-item'), 'page navigation is available')
+  assert.ok(ui.$('.bt-intent-input'), 'the intent input stays above the pages')
+  await ui.click('.bt-settings-close')
+  assert.equal(ui.closed(), 1)
 })
 
 test('the answer to a request is not replaced by the search that ran while typing', async () => {
@@ -158,7 +171,7 @@ test('a refused save stays with its reason; a refused undo is never called undon
   await ui.enter()
   assert.equal(ui.phase(), 'done')
   reason = 'Disk is full'
-  await ui.click('.bt-intent-drop button')
+  await ui.click('.bt-intent-said button')
   assert.equal(ui.phase(), 'plan')
   assert.equal(ui.text('.bt-intent-item [role=alert]').length, 2)
   assert.equal(ui.prefs().appearance.mode, 'dark')
@@ -183,15 +196,15 @@ test('when part of a plan is refused, what was saved can still be undone, alone 
     if (retry) {
       await ui.click('.bt-intent-apply')
       assert.equal(ui.phase(), 'done')
-      assert.match(ui.text('.bt-intent-drop').join(), /2 settings changed/)
-      await ui.click('.bt-intent-drop button')
+      assert.match(ui.text('.bt-intent-said').join(), /2 settings changed/)
+      await ui.click('.bt-intent-said button')
       assert.deepEqual(updates, [{ role: 'Boss' }, { role: 'Lead' }])
     } else {
       await ui.click('.bt-intent-said button')
       assert.deepEqual(updates, [])
     }
     assert.equal(ui.phase(), 'done')
-    assert.match(ui.text('.bt-intent-drop').join(), /Changed back/)
+    assert.match(ui.text('.bt-intent-said').join(), /Changed back/)
     assert.equal(ui.prefs().appearance.mode, 'light')
     await ui.close()
   }
@@ -302,17 +315,19 @@ test('Escape goes back one step at a time and stops a request under way', async 
   assert.equal(ui.closed(), 1)
 })
 
-test('one place to go opens right there; every page is one click away', async () => {
+test('settings open on their pages by default, and a place found opens right there in the list', async () => {
   const plan = ({ settings }) => ({ items: [{ id: settings.find(spec => spec.kind === 'open' && /secrets/i.test(spec.name)).id }], note: '' })
   const ui = await open({ plan })
+  assert.equal(ui.$('.bt-intent').dataset.entry, 'pages')
+  assert.ok(ui.$('.bt-settings'), 'the pages are open under the input')
   await ui.type('where do my tokens live')
   await ui.enter()
-  assert.equal(ui.$('.bt-settings'), null, 'the pages stay closed')
+  assert.ok(ui.$('.bt-settings'), 'the pages stay underneath what was found')
+  assert.ok(ui.$('.bt-intent-cover'), 'the result covers the pages')
   assert.ok(ui.$('.bt-live[data-open] .bt-live-page'), 'the page is open in the list')
   await ui.close()
   const all = await open()
-  await all.click('.bt-intent-go')
-  assert.ok(all.$('.bt-settings'))
+  assert.ok(all.$('.bt-settings') && all.$('.bt-intent-input'), 'every page is a click away under the same input')
   await all.close()
   const direct = await open({ page: 'models' })
   assert.equal(direct.$('.bt-intent').dataset.entry, 'pages', 'a direct route opens on its page')
@@ -389,9 +404,8 @@ test('a row whose setting is gone leaves the list, not the window', async () => 
 
 test('a letter typed anywhere goes to the input, but not from a field, an open menu or a shortcut', async () => {
   const ui = await open()
-  await ui.click('.bt-intent-go')
   const input = ui.$('.bt-intent-input')
-  assert.ok(window.document.activeElement === input, 'the button that opened the pages hands the keyboard back')
+  assert.ok(window.document.activeElement === input, 'opening the pages hands the keyboard to the input')
   const key = (target, init) => act(async () => { target.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'a', bubbles: true, cancelable: true, ...init })) })
   const away = () => act(async () => { input.blur() })
   await away()
@@ -416,7 +430,11 @@ test('the search shortcut brings the input back while the last change is still s
   await ui.wait(400)
   await ui.click('.bt-intent-apply')
   await ui.wait(50)
-  assert.equal(ui.$('.bt-intent-input'), null, 'what was changed stands in its place')
+  const input = ui.$('.bt-intent-input')
+  assert.ok(input, 'the input stays above the pages while the last change is shown')
+  assert.match(ui.text('.bt-intent-said').join(), /1 setting changed/)
+  await act(async () => { input.blur() })
+  assert.notEqual(window.document.activeElement, input)
   // Either key: which one counts follows the system the test runs on.
   for (const init of [{ metaKey: true }, { ctrlKey: true }]) {
     await act(async () => { window.document.body.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'k', code: 'KeyK', bubbles: true, cancelable: true, ...init })) })
@@ -607,12 +625,13 @@ test('an app is connected from its own row, with no page around it', async () =>
   await ui.type('github')
   await ui.wait(220)
   assert.equal(ui.text('.bt-intent-item').length, 1)
-  assert.equal(ui.$('.bt-settings-main'), null)
+  assert.ok(ui.$('.bt-intent-cover .bt-live'), 'the app row is drawn in the list')
+  assert.ok(ui.$('.bt-settings-main'), 'the pages stay underneath')
   assert.ok([...window.document.querySelectorAll('.bt-live button')].some(button => button.textContent === 'Connect'))
   assert.equal(ui.$('.bt-app-bar'), null, 'the rest of the Connectors page stays away')
 })
 
-test('Enter on the name of anything keeps on screen what typing it brought up', async () => {
+test('Enter on the name of anything sends it to its page, and keeps an app row in the list', async () => {
   for (const name of ['Chief', 'GitHub', 'Slack', 'Telegram', 'Usage', 'Keyboard shortcuts', 'Extensions', 'Font size']) {
     const ui = await open({ roster: makeRoster(withApps) })
     const shown = () => ui.text('.bt-intent-found .bt-intent-item').length
@@ -623,8 +642,14 @@ test('Enter on the name of anything keeps on screen what typing it brought up', 
     await ui.enter()
     await ui.wait(50)
     assert.equal(ui.asked.length, 0, `${name}: nothing to ask a model`)
-    assert.equal(ui.phase(), 'preview', name)
-    assert.equal(shown(), typed, `${name}: Enter keeps it`)
+    if (['GitHub', 'Slack', 'Telegram'].includes(name)) {
+      assert.equal(ui.phase(), 'preview', `${name}: an app stays in the list`)
+      assert.equal(shown(), typed, `${name}: Enter keeps it`)
+    } else {
+      assert.equal(ui.phase(), 'idle', `${name}: a place opens its page`)
+      assert.equal(ui.$('.bt-intent-cover'), null, `${name}: the pages show again`)
+      assert.ok(ui.$('.bt-settings-main'), `${name}: the settings pages stay on screen`)
+    }
     await ui.close()
   }
 })
@@ -658,7 +683,7 @@ test('a page opens in the list and its links stay there', async () => {
   assert.equal(ui.$('.bt-live-page').dataset.page, 'bots')
   await act(async () => { [...window.document.querySelectorAll('.bt-live-page button')].find(button => button.textContent.startsWith('New Bot')).click() })
   assert.ok(ui.$('.bt-live .bt-create-card'), 'the form for a new Bot opens where the list was')
-  assert.equal(ui.$('.bt-settings-main'), null)
+  assert.ok(ui.$('.bt-intent-cover .bt-live-page'), 'the page stays in the list above the settings pages')
   await ui.click('.bt-live-back')
   assert.equal(ui.$('.bt-live .bt-create-card'), null)
   await ui.click('.bt-live-head')

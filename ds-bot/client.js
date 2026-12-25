@@ -115619,15 +115619,11 @@ body:is([data-bt-effects=reduced],[data-bt-effects=off]) .bt-intent :is(.bt-inte
 var import_react118 = require("react");
 var isFrontPage = (page, id) => (page === void 0 || page === null || page === "overview" || page === "guide") && !id;
 function SettingsDialog({ page, id, roster, actions, useUpdate, leaving = false, dsh }) {
-  const direct = !isFrontPage(page, id);
-  const [opened, setOpened] = (0, import_react118.useState)(direct);
-  if (direct && !opened) setOpened(true);
   const [arrival, setArrival] = (0, import_react118.useState)(null);
   const frameRef = (0, import_react118.useRef)(null);
   const pagesRef = (0, import_react118.useRef)(null);
   const open = (0, import_react118.useCallback)((hit) => {
     setArrival(hit === null ? null : { ...hit });
-    setOpened(true);
   }, []);
   const close = (0, import_react118.useCallback)(() => {
     pagesRef.current?.dismissTour();
@@ -115649,7 +115645,7 @@ function SettingsDialog({ page, id, roster, actions, useUpdate, leaving = false,
     pagesRef,
     onOpen: open,
     onClose: close,
-    pages: opened || direct ? ({ covered, leave, deviceSaves, onFit }) => (0, import_react118.createElement)(SettingsPages, { deviceSaves, onFit, handleRef: pagesRef, frameRef, page, id, roster, actions, useUpdate, leaving, dsh, arrival, covered, onMove: leave, close }) : null
+    pages: ({ covered, leave, deviceSaves, onFit }) => (0, import_react118.createElement)(SettingsPages, { deviceSaves, onFit, handleRef: pagesRef, frameRef, page, id, roster, actions, useUpdate, leaving, dsh, arrival, covered, onMove: leave, close })
   });
 }
 

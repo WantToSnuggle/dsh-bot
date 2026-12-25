@@ -1,6 +1,5 @@
-// The way into Settings: one window (settings-intent.js) that opens as its input alone, or on
-// a settings page when a direct route asks for one. Once the pages are open they stay until
-// Settings closes.
+// The way into Settings: one window (settings-intent.js) that always opens on its settings
+// pages, with the input above them. `page` and `id` pick the page inside the window.
 import { createElement as h, useCallback, useMemo, useRef, useState } from 'react'
 import { dshPages, settingsPageAvailable, SettingsPages } from './settings.js'
 import { SettingsIntent } from './settings-intent.js'
@@ -11,16 +10,12 @@ export const isFrontPage = (page, id) => (page === undefined || page === null ||
 
 /** The Settings window. */
 export function SettingsDialog({ page, id, roster, actions, useUpdate, leaving = false, dsh }) {
-  const direct = !isFrontPage(page, id)
-  const [opened, setOpened] = useState(direct)
-  if (direct && !opened) setOpened(true)
   // The hit the input sent the pages to; a new object each time, so the same one works twice.
   const [arrival, setArrival] = useState(null)
   const frameRef = useRef(null)
   const pagesRef = useRef(null)
   const open = useCallback((hit) => {
     setArrival(hit === null ? null : { ...hit })
-    setOpened(true)
   }, [])
   const close = useCallback(() => {
     pagesRef.current?.dismissTour()
@@ -31,8 +26,6 @@ export function SettingsDialog({ page, id, roster, actions, useUpdate, leaving =
   }), [roster, actions, dsh])
   return h(SettingsIntent, {
     context, useUpdate, leaving, frameRef, pagesRef, onOpen: open, onClose: close,
-    pages: opened || direct
-      ? ({ covered, leave, deviceSaves, onFit }) => h(SettingsPages, { deviceSaves, onFit, handleRef: pagesRef, frameRef, page, id, roster, actions, useUpdate, leaving, dsh, arrival, covered, onMove: leave, close })
-      : null,
+    pages: ({ covered, leave, deviceSaves, onFit }) => h(SettingsPages, { deviceSaves, onFit, handleRef: pagesRef, frameRef, page, id, roster, actions, useUpdate, leaving, dsh, arrival, covered, onMove: leave, close }),
   })
 }
