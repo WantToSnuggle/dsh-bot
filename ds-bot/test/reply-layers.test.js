@@ -294,6 +294,18 @@ test('summaryAllowed ignores 、-enclosed enumeration labels without excusing re
   assert.equal(summaryAllowed({ summary: '下一步需要用户处理。', text: '正文详情完整保留。' }), false)
 })
 
+test('summaryAllowed keeps descriptive mentions of request phrases and old failures out of the gate', () => {
+  const summary = '本次说明已完成。'
+  for (const detail of [
+    '还检查了枚举标签场景，例如“摘要阻塞、正文阻塞、提问、需用户处理、空白摘要”，避免列表中的普通词语被误判成需要用户介入的真实请求。',
+    '这样像“等你回复”这种正则可以只匹配前缀“等你”的枚举项也能正确覆盖，而独立成句或夹在普通散文里的“需要用户处理”“需要你确认”照旧被拦截。',
+    '补了真实 Chromium 布局回归测试，旧实现会因为折叠层宽度远超消息列而失败；',
+    '回归测试直接复用了你那份 4,824 字的实测原文做基准：修复前按测试驱动先跑出失败，改完后原文返回 true。',
+  ]) {
+    assert.equal(summaryAllowed({ summary, text: `${summary}\n\n${detail}` }), true, detail)
+  }
+})
+
 const hasLoneSurrogate = (s) => {
   for (let i = 0; i < s.length; i += 1) {
     const code = s.charCodeAt(i)

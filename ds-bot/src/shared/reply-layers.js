@@ -134,6 +134,15 @@ const ASKS_USER_SCAN = new RegExp(ASKS_USER.source, 'gi')
 const NEGATED_NEED = /无需|不需要|不需|无须/g
 const withoutNegatedNeed = text => text.replace(NEGATED_NEED, match => ' '.repeat(match.length))
 const ENUM_TAIL = /^[^，,。；;：:！!？?\n、]{0,24}、/
+// Prose that talks about a request phrase ("misjudged as needing user action") is not the
+// request itself. Only skip the descriptive lead immediately in front of the matched phrase.
+const DESCRIPTIVE_ASKS_USER_LEAD = /(?:误判成|误判为|当成|当作|视为|识别成|识别为|算成|写成|描述成|称为|叫做|例如|比如)$/
+const QUOTED_SPAN = /“[^”\n]*”|‘[^’\n]*’|「[^」\n]*」|『[^』\n]*』|"[^"\n]*"/g
+const maskQuotes = text => (
+  text.includes('“') || text.includes('‘') || text.includes('「') || text.includes('『') || text.includes('"')
+    ? text.replace(QUOTED_SPAN, match => ' '.repeat(match.length))
+    : text
+)
 const asksUser = (text) => {
   const masked = withoutNegatedNeed(text)
   for (const match of masked.matchAll(ASKS_USER_SCAN)) {
@@ -142,6 +151,7 @@ const asksUser = (text) => {
     // Items enclosed by 、 ("提问、需用户处理、空白摘要") are labels, even when the match is only
     // the item's opening words (e.g. "等你" inside "等你回复"); real requests lack that enclosure.
     if (before.endsWith('、') && ENUM_TAIL.test(after)) continue
+    if (DESCRIPTIVE_ASKS_USER_LEAD.test(before)) continue
     return true
   }
   return false
@@ -151,6 +161,7 @@ export const addressedToUser = text => typeof text === 'string' && ADDRESSES_USE
 
 // Scan detail lines outside code and quotes for live blockers or questions aimed at the user.
 // A past failure that was already fixed (or reported as 0 failed) is normal evidence and collapses.
+const HISTORICAL_PHRASE = /(?:修复前|旧实现|旧版(?:本)?|旧代码|旧行为|旧逻辑)/i
 function textNeedsUserAttention(text) {
   if (typeof text !== 'string') return false
   const lines = text.replace(/\r\n?/g, '\n').split('\n')
@@ -166,7 +177,7 @@ function textNeedsUserAttention(text) {
       fence = { char: open[1][0], len: open[1].length }
       continue
     }
-    const line = maskInlineCode(raw).trim()
+    const line = maskQuotes(maskInlineCode(raw)).trim()
     if (line === '') continue
     if (asksUser(line)) return true
     if (QUESTION_TAIL.test(line) && QUESTION_CUE.test(line)) return true
@@ -176,6 +187,7 @@ function textNeedsUserAttention(text) {
       const clause = part.replace(CONJUNCTION_LEAD, '').trim()
       if (clause === '' || NO_FAILURE.test(clause) || !DETAIL_BLOCKER_LEAD.test(clause)) continue
       if (HYPOTHETICAL_LEAD.test(clause)) continue
+      if (HISTORICAL_PHRASE.test(clause) && !CURRENT_CONTRAST.test(clause)) continue
       return true
     }
   }

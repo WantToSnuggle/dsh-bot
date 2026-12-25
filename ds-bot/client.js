@@ -82359,17 +82359,22 @@ var ASKS_USER_SCAN = new RegExp(ASKS_USER.source, "gi");
 var NEGATED_NEED = /无需|不需要|不需|无须/g;
 var withoutNegatedNeed = (text) => text.replace(NEGATED_NEED, (match) => " ".repeat(match.length));
 var ENUM_TAIL = /^[^，,。；;：:！!？?\n、]{0,24}、/;
+var DESCRIPTIVE_ASKS_USER_LEAD = /(?:误判成|误判为|当成|当作|视为|识别成|识别为|算成|写成|描述成|称为|叫做|例如|比如)$/;
+var QUOTED_SPAN = /“[^”\n]*”|‘[^’\n]*’|「[^」\n]*」|『[^』\n]*』|"[^"\n]*"/g;
+var maskQuotes = (text) => text.includes("“") || text.includes("‘") || text.includes("「") || text.includes("『") || text.includes('"') ? text.replace(QUOTED_SPAN, (match) => " ".repeat(match.length)) : text;
 var asksUser = (text) => {
   const masked = withoutNegatedNeed(text);
   for (const match of masked.matchAll(ASKS_USER_SCAN)) {
     const before = masked.slice(0, match.index).trimEnd();
     const after = masked.slice(match.index + match[0].length);
     if (before.endsWith("、") && ENUM_TAIL.test(after)) continue;
+    if (DESCRIPTIVE_ASKS_USER_LEAD.test(before)) continue;
     return true;
   }
   return false;
 };
 var addressedToUser = (text) => typeof text === "string" && ADDRESSES_USER.test(text);
+var HISTORICAL_PHRASE = /(?:修复前|旧实现|旧版(?:本)?|旧代码|旧行为|旧逻辑)/i;
 function textNeedsUserAttention(text) {
   if (typeof text !== "string") return false;
   const lines = text.replace(/\r\n?/g, "\n").split("\n");
@@ -82385,7 +82390,7 @@ function textNeedsUserAttention(text) {
       fence = { char: open[1][0], len: open[1].length };
       continue;
     }
-    const line = maskInlineCode(raw).trim();
+    const line = maskQuotes(maskInlineCode(raw)).trim();
     if (line === "") continue;
     if (asksUser(line)) return true;
     if (QUESTION_TAIL.test(line) && QUESTION_CUE.test(line)) return true;
@@ -82395,6 +82400,7 @@ function textNeedsUserAttention(text) {
       const clause = part.replace(CONJUNCTION_LEAD, "").trim();
       if (clause === "" || NO_FAILURE.test(clause) || !DETAIL_BLOCKER_LEAD.test(clause)) continue;
       if (HYPOTHETICAL_LEAD.test(clause)) continue;
+      if (HISTORICAL_PHRASE.test(clause) && !CURRENT_CONTRAST.test(clause)) continue;
       return true;
     }
   }
