@@ -25,6 +25,7 @@ import { localeKey, mdLabels, t } from './i18n.js'
 import { call } from './api.js'
 import { turnReasoning, turnActivity, thinkingStep, opensReply, stepLiveActivity } from './turn-reasoning.js'
 import { presentedFiles } from '../shared/presented-files.js'
+import { summaryAllowed } from '../shared/reply-layers.js'
 import { metaToolTextName } from '../shared/meta-tools.js'
 import { FOLD_AT, FOLD_HUGE, stripLongNote, useFold } from './fold.js'
 import { useSessionMentions } from './session-mentions.js'
@@ -2260,6 +2261,12 @@ export function TriggerCell({ node, sessionId, openFile, useRoster, useSessions,
         // A post past what a message holds came as a file, with its start only.
         const file = source.length === undefined ? undefined : (data.content ?? []).find(block => block?.type === 'file')?.attachment
         const text = stripHeader(contentText(data.content))
+        const presented = presentedFiles(source.presented)
+        const summary = summaryAllowed({
+          summary: source.summary,
+          text,
+          hasFiles: file !== undefined || presented.length > 0,
+        }) ? source.summary : undefined
         // A trigger's data carries no turn; its event seq / exchangeId is the durable name of this post.
         const postMessageId = typeof source.exchangeId === 'string' && source.exchangeId !== '' ? `post:${source.exchangeId}` : undefined
         const reactionId = postReactionIdentity({
@@ -2271,7 +2278,7 @@ export function TriggerCell({ node, sessionId, openFile, useRoster, useSessions,
           time: data.time,
         })
         return h(GroupMessage, {
-          bot: poster, text: file ? stripLongNote(text) : text, files: presentedFiles(source.presented), openFile, room, sessionId, roster, actions,
+          bot: poster, text: file ? stripLongNote(text) : text, files: presented, summaries: summary !== undefined ? [summary] : undefined, openFile, room, sessionId, roster, actions,
           msgKey: reactionId?.key, legacyMsgKeys: reactionId?.legacy, useUi, time: data.time,
           claims: source.claims, anchorSessionId: sessionId, turn, messageId: postMessageId,
           changes: source.changes,

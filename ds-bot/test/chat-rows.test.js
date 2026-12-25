@@ -278,6 +278,21 @@ test('a group post carries claims both live and in earlier chat rows', () => {
   assert.deepEqual(earlier.props.claims, claims)
 })
 
+test('a layered group post passes its summary to the live bubble through the same gate', () => {
+  const team = { ...roster, roomsById: { g: { id: 'g' } }, exchangeTurns: {} }
+  const cell = source => TriggerCell({
+    node: { data: { source, turn: 1, time: 1, content: [{ type: 'text', text: 'Report\n\nDetails' }] } },
+    sessionId: 'g', useRoster: pick => pick(team), useSessions: pick => pick({ byId: {} }),
+    useTurnClock: pick => pick({}), useUi: pick => pick({}), actions: {},
+  })
+  const valid = cell({ kind: 'bot', role: 'post', senderSessionId: 'b', summary: 'Summary' }).props.summaries
+  assert.equal(valid?.length, 1)
+  assert.equal(valid?.[0], 'Summary')
+  assert.equal(cell({ kind: 'bot', role: 'post', senderSessionId: 'b', summary: '构建失败：端口被占用' }).props.summaries, undefined)
+  assert.equal(cell({ kind: 'bot', role: 'post', senderSessionId: 'b', summary: '需要你确认是否继续？' }).props.summaries, undefined)
+  assert.equal(cell({ kind: 'bot', role: 'post', senderSessionId: 'b' }).props.summaries, undefined)
+})
+
 test('a marked final reply stacks onto earlier progress and keeps later messages below its marker', () => {
   const claims = { missingFiles: ['./missing.md'] }
   const progress = { botId: 'b', text: 'Started' }
