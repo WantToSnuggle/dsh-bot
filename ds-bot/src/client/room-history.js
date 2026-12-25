@@ -49,32 +49,75 @@ export function turnTailTurn(turn) {
   return undefined
 }
 
-export function roomHistoryPlan(snapshot, keep = ROOM_HISTORY_KEEP) {
-  if (!snapshot || typeof snapshot !== 'object') return null
-  const limit = Number.isFinite(keep) ? Math.max(0, Math.floor(keep)) : ROOM_HISTORY_KEEP
-  const nodes = snapshot.nodes
-  const candidates = []
-  if (Array.isArray(snapshot.order) && typeof nodes?.get === 'function') {
-    for (const key of snapshot.order) {
-      let node
-      try { node = nodes.get(key) } catch { node = undefined }
-      if (node !== undefined && node !== null) candidates.push(node)
-    }
-  } else if (typeof nodes?.values === 'function') {
-    try { candidates.push(...nodes.values()) } catch { /* snapshot still loading */ }
+// Both controllers ask for the same chat snapshot on every streaming update. The DSH
+// chat store keeps its node collection across updates and only replaces `order` when
+// the visible structure changes, so one cached combined plan serves both and a
+// content-only update only reclassifies the nodes whose references changed.
+const snapshotPlans = new WeakMap()
+
+const normalizedKeep = keep => (Number.isFinite(keep) ? Math.max(0, Math.floor(keep)) : ROOM_HISTORY_KEEP)
+
+function valuesTokenOf(nodes) {
+  if (!nodes || nodes instanceof Map || typeof nodes.values !== 'function') return null
+  try {
+    const values = nodes.values()
+    return Array.isArray(values) ? values : null
+  } catch {
+    return null
   }
+}
+
+function buildSnapshotPlans(nodes, order, keep, valuesToken = null) {
+  const useOrder = Array.isArray(order) && typeof nodes?.get === 'function'
+  const keys = useOrder ? order.slice() : null
+  const nodesAt = []
+  if (useOrder) {
+    nodesAt.length = keys.length
+    for (let i = 0; i < keys.length; i += 1) {
+      let node
+      try { node = nodes.get(keys[i]) } catch { node = undefined }
+      nodesAt[i] = node === null ? undefined : node
+    }
+  } else if (valuesToken !== null || (nodes && typeof nodes.values === 'function')) {
+    try {
+      for (const node of valuesToken !== null ? valuesToken : nodes.values()) nodesAt.push(node === null ? undefined : node)
+    } catch { /* snapshot still loading */ }
+  }
+  const turnsAt = []
+  const visibleAt = new Uint8Array(nodesAt.length)
   const seen = new Set()
   const turns = []
   const allTurns = new Set()
-  for (const node of candidates) {
+  const keyByTurn = new Map()
+  const turnByKey = new Map()
+  const nodesByTurn = new Map()
+  for (let i = 0; i < nodesAt.length; i += 1) {
+    const node = nodesAt[i]
+    if (node === undefined) continue
     const turn = chatNodeTurn(node)
-    if (Number.isInteger(turn)) allTurns.add(turn)
-    if (!isVisibleChatNode(node)) continue
-    if (!Number.isInteger(turn) || seen.has(turn)) continue
-    seen.add(turn)
-    turns.push(turn)
+    const visible = isVisibleChatNode(node)
+    turnsAt[i] = turn
+    visibleAt[i] = visible ? 1 : 0
+    if (Number.isInteger(turn)) {
+      allTurns.add(turn)
+      if (useOrder) {
+        const key = keys[i]
+        if (!keyByTurn.has(turn)) keyByTurn.set(turn, key)
+        if (key !== undefined && key !== null) turnByKey.set(String(key), turn)
+      }
+      let bucket = nodesByTurn.get(turn)
+      if (bucket === undefined) {
+        bucket = []
+        nodesByTurn.set(turn, bucket)
+      }
+      bucket.push(node)
+    }
+    if (visible && Number.isInteger(turn) && !seen.has(turn)) {
+      seen.add(turn)
+      turns.push(turn)
+    }
   }
-  const split = Math.max(0, turns.length - limit)
+  const split = Math.max(0, turns.length - keep)
   const older = turns.slice(0, split)
   const recentTurns = turns.slice(split)
   let hiddenTurns = EMPTY_TURN_SET
@@ -88,13 +131,149 @@ export function roomHistoryPlan(snapshot, keep = ROOM_HISTORY_KEEP) {
     }
     hiddenTurns = hidden
   }
-  return {
+  const history = {
     totalTurns: turns.length,
     hiddenTurns,
     hiddenCount: hiddenTurns.size,
     foldable: older.length > 0,
     recentTurns,
   }
+  const rankByTurn = new Map()
+  for (let index = 0; index < turns.length; index += 1) rankByTurn.set(turns[index], index)
+  const progressive = {
+    turns,
+    totalTurns: turns.length,
+    rankByTurn,
+    keyByTurn,
+    turnByKey,
+    nodesByTurn,
+    recentTurns: history.recentTurns,
+    hiddenTurns: history.hiddenTurns,
+    hiddenCount: history.hiddenCount,
+  }
+  return { useOrder, keys, nodesAt, turnsAt, visibleAt, plan: { history, progressive } }
+}
+
+function refreshSnapshotPlans(entry, snapshot, nodes, order, token) {
+  const useOrder = Array.isArray(order) && typeof nodes?.get === 'function'
+  if (useOrder !== entry.useOrder) return null
+  const changes = []
+  if (useOrder) {
+    const keys = entry.keys
+    if (order.length !== keys.length) return null
+    for (let i = 0; i < keys.length; i += 1) {
+      const key = order[i]
+      if (key !== keys[i]) return null
+      let node
+      try { node = nodes.get(key) } catch { node = undefined }
+      if (node === null) node = undefined
+      const previous = entry.nodesAt[i]
+      if (node === previous) continue
+      const turn = node === undefined ? undefined : chatNodeTurn(node)
+      const visible = node === undefined ? 0 : (isVisibleChatNode(node) ? 1 : 0)
+      if (turn !== entry.turnsAt[i] || visible !== entry.visibleAt[i]) return null
+      changes.push({ index: i, previous, next: node, turn })
+    }
+  } else {
+    if (token !== null && entry.valuesToken === token) {
+      entry.snapshot = snapshot
+      return entry.plan
+    }
+    const values = []
+    try {
+      if (token !== null) {
+        for (const node of token) values.push(node === null ? undefined : node)
+      } else if (nodes && typeof nodes.values === 'function') {
+        for (const node of nodes.values()) values.push(node === null ? undefined : node)
+      }
+    } catch { return null }
+    if (values.length !== entry.nodesAt.length) return null
+    for (let i = 0; i < values.length; i += 1) {
+      const node = values[i]
+      const previous = entry.nodesAt[i]
+      if (node === previous) continue
+      const turn = node === undefined ? undefined : chatNodeTurn(node)
+      const visible = node === undefined ? 0 : (isVisibleChatNode(node) ? 1 : 0)
+      if (turn !== entry.turnsAt[i] || visible !== entry.visibleAt[i]) return null
+      changes.push({ index: i, previous, next: node, turn })
+    }
+  }
+  if (changes.length > 0) {
+    let nextNodesByTurn = null
+    let clonedBuckets = null
+    for (const change of changes) {
+      if (!Number.isInteger(change.turn)) continue
+      const previousBucket = entry.plan.progressive.nodesByTurn.get(change.turn)
+      const at = previousBucket === undefined ? -1 : previousBucket.indexOf(change.previous)
+      if (at < 0) return null
+      if (nextNodesByTurn === null) nextNodesByTurn = new Map(entry.plan.progressive.nodesByTurn)
+      if (clonedBuckets === null) clonedBuckets = new Map()
+      let bucket = clonedBuckets.get(change.turn)
+      if (bucket === undefined) {
+        bucket = previousBucket.slice()
+        clonedBuckets.set(change.turn, bucket)
+        nextNodesByTurn.set(change.turn, bucket)
+      }
+      bucket[at] = change.next
+    }
+    for (const change of changes) entry.nodesAt[change.index] = change.next
+    if (nextNodesByTurn !== null) {
+      const progressive = { ...entry.plan.progressive, nodesByTurn: nextNodesByTurn }
+      entry.plan = { history: entry.plan.history, progressive }
+    }
+  }
+  entry.order = useOrder ? order : entry.order
+  if (!useOrder) entry.valuesToken = token
+  entry.snapshot = snapshot
+  return entry.plan
+}
+
+function chatSnapshotPlans(snapshot, keep = ROOM_HISTORY_KEEP) {
+  if (!snapshot || typeof snapshot !== 'object') return null
+  const limit = normalizedKeep(keep)
+  const nodes = snapshot.nodes
+  const order = snapshot.order
+  const useOrder = Array.isArray(order) && typeof nodes?.get === 'function'
+  const cacheable = nodes !== null && (typeof nodes === 'object' || typeof nodes === 'function')
+  const entry = cacheable ? snapshotPlans.get(nodes) : undefined
+  // Order-mode snapshots never touch nodes.values(): in DSH that getter rebuilds its
+  // cached visible-node array after every content update, which we must not trigger.
+  let token = null
+  let tokenRead = false
+  if (entry !== undefined && entry.keep === limit) {
+    if (entry.snapshot === snapshot) return entry.plan
+    if (!useOrder && cacheable) {
+      token = valuesTokenOf(nodes)
+      tokenRead = true
+    }
+    const refreshed = refreshSnapshotPlans(entry, snapshot, nodes, order, token)
+    if (refreshed !== null) return refreshed
+  }
+  if (!useOrder && cacheable && !tokenRead) token = valuesTokenOf(nodes)
+  const built = buildSnapshotPlans(nodes, order, limit, token)
+  if (!cacheable) return built.plan
+  snapshotPlans.set(nodes, {
+    keep: limit,
+    snapshot,
+    useOrder: built.useOrder,
+    order: built.useOrder ? order : null,
+    keys: built.keys,
+    nodesAt: built.nodesAt,
+    turnsAt: built.turnsAt,
+    visibleAt: built.visibleAt,
+    valuesToken: token,
+    plan: built.plan,
+  })
+  return built.plan
+}
+
+export function roomHistoryPlan(snapshot, keep = ROOM_HISTORY_KEEP) {
+  const plans = chatSnapshotPlans(snapshot, keep)
+  return plans === null ? null : plans.history
+}
+
+export function sharedSnapshotPlans(snapshot, keep = ROOM_HISTORY_KEEP) {
+  return chatSnapshotPlans(snapshot, keep)
 }
 
 export function roomHistoryPlanIsEmpty(plan) {

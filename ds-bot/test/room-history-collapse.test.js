@@ -19,6 +19,7 @@ import {
   turnTailTurn,
 } from '../src/client/room-history.js'
 import { findMessageRow, jumpToMessageThroughHistory, messageJumpTarget, registerGroupReplyTarget } from '../src/client/message-jump.js'
+import { progressivePlan } from '../src/client/progressive-render.js'
 import { createSource } from '../src/client/sources.js'
 
 const PLUGIN = dirname(dirname(fileURLToPath(import.meta.url)))
@@ -82,6 +83,181 @@ test('room history plan keeps the latest five visible turns and ignores non-visi
   assert.equal(chatNodeTurn({ data: { turn: 4 } }), 4)
   assert.equal(turnTailTurn({ turn: 6 }), 6)
   assert.equal(turnTailTurn(6), 6)
+})
+
+const countedChatStore = (turns, { stableValues = false } = {}) => {
+  const byKey = new Map(turns.map(turn => [`n:${turn}`, node(turn)]))
+  const counts = { get: 0, values: 0 }
+  let valuesCache = stableValues ? [...byKey.values()] : null
+  return {
+    byKey,
+    counts,
+    store: {
+      get(key) {
+        counts.get += 1
+        return byKey.get(key)
+      },
+      values() {
+        counts.values += 1
+        return stableValues ? valuesCache : byKey.values()
+      },
+    },
+    set(key, value) {
+      byKey.set(key, value)
+      if (stableValues) valuesCache = [...byKey.values()]
+    },
+  }
+}
+
+test('roomHistoryPlan and progressivePlan share one scan and one plan per snapshot', () => {
+  const order = ['n:1', 'n:2', 'n:3', 'n:4', 'n:5', 'n:6', 'n:7', 'n:8']
+  const counted = countedChatStore([1, 2, 3, 4, 5, 6, 7, 8])
+  const snapshot = { order, nodes: counted.store }
+  const history = roomHistoryPlan(snapshot)
+  assert.equal(counted.counts.get, 8)
+  assert.equal(counted.counts.values, 0)
+  const progressive = progressivePlan(snapshot)
+  assert.equal(counted.counts.get, 8)
+  assert.equal(counted.counts.values, 0)
+  assert.equal(history.hiddenCount, 3)
+  assert.equal(progressive.totalTurns, 8)
+  assert.equal(progressive.hiddenTurns, history.hiddenTurns)
+  assert.equal(progressive.recentTurns, history.recentTurns)
+  assert.equal(roomHistoryPlan(snapshot), history)
+  assert.equal(progressivePlan(snapshot), progressive)
+  assert.equal(counted.counts.get, 8)
+  assert.equal(counted.counts.values, 0)
+
+  const narrow = roomHistoryPlan(snapshot, 2)
+  assert.equal(narrow.hiddenCount, 6)
+  assert.deepEqual(narrow.recentTurns, [7, 8])
+  const expanded = progressivePlan(snapshot, 2)
+  assert.equal(expanded.hiddenCount, 6)
+  assert.deepEqual(expanded.recentTurns, [7, 8])
+  assert.equal(roomHistoryPlan(snapshot).hiddenCount, 3)
+})
+
+test('content-only snapshot updates reuse the shared plan and refresh node references incrementally', () => {
+  const order = ['n:1', 'n:2', 'n:3', 'n:4', 'n:5', 'n:6', 'n:7', 'n:8']
+  const counted = countedChatStore([1, 2, 3, 4, 5, 6, 7, 8], { stableValues: true })
+  const firstSnapshot = { order, nodes: counted.store }
+  const firstHistory = roomHistoryPlan(firstSnapshot)
+  const firstProgressive = progressivePlan(firstSnapshot)
+  const originalNode = counted.byKey.get('n:8')
+  assert.equal(counted.counts.get, 8)
+  assert.equal(counted.counts.values, 0)
+  let expectedGets = 8
+
+  const sameSnapshot = { order, nodes: counted.store }
+  assert.equal(roomHistoryPlan(sameSnapshot), firstHistory)
+  expectedGets += 8
+  assert.equal(counted.counts.get, expectedGets)
+  assert.equal(counted.counts.values, 0)
+  assert.equal(progressivePlan(sameSnapshot), firstProgressive)
+  assert.equal(counted.counts.get, expectedGets)
+
+  const streamingNode = node(8, { data: { blocks: [{ kind: 'text', text: 'streaming' }] } })
+  counted.set('n:8', streamingNode)
+  const streamingSnapshot = { order, nodes: counted.store }
+  const streamingHistory = roomHistoryPlan(streamingSnapshot)
+  assert.equal(streamingHistory, firstHistory)
+  expectedGets += 8
+  assert.equal(counted.counts.get, expectedGets)
+  assert.equal(counted.counts.values, 0)
+  const streamingProgressive = progressivePlan(streamingSnapshot)
+  assert.equal(counted.counts.get, expectedGets)
+  assert.notEqual(streamingProgressive.nodesByTurn, firstProgressive.nodesByTurn)
+  assert.equal(streamingProgressive.nodesByTurn.get(8).at(-1), streamingNode)
+  assert.equal(firstProgressive.nodesByTurn.get(8).at(-1), originalNode)
+  assert.equal(streamingProgressive.turns, firstProgressive.turns)
+  assert.equal(streamingProgressive.rankByTurn, firstProgressive.rankByTurn)
+  assert.equal(streamingProgressive.keyByTurn, firstProgressive.keyByTurn)
+  assert.equal(streamingProgressive.turnByKey, firstProgressive.turnByKey)
+
+  const secondStreamingNode = node(8, { data: { blocks: [{ kind: 'text', text: 'streaming-2' }] } })
+  counted.set('n:8', secondStreamingNode)
+  const copiedOrder = order.slice()
+  const copiedOrderSnapshot = { order: copiedOrder, nodes: counted.store }
+  const copiedHistory = progressivePlan(copiedOrderSnapshot)
+  expectedGets += 8
+  assert.equal(counted.counts.get, expectedGets)
+  assert.equal(counted.counts.values, 0)
+  assert.notEqual(copiedHistory.nodesByTurn, streamingProgressive.nodesByTurn)
+  assert.equal(copiedHistory.nodesByTurn.get(8).at(-1), secondStreamingNode)
+  assert.equal(streamingProgressive.nodesByTurn.get(8).at(-1), streamingNode)
+  assert.equal(copiedHistory.turns, firstProgressive.turns)
+  assert.equal(roomHistoryPlan(copiedOrderSnapshot), firstHistory)
+  assert.equal(counted.counts.get, expectedGets)
+  assert.equal(progressivePlan(copiedOrderSnapshot).nodesByTurn.get(8).at(-1), secondStreamingNode)
+})
+
+test('structural, visibility, order, keep and values-only changes rebuild or increment safely', () => {
+  const order = ['n:1', 'n:2', 'n:3', 'n:4', 'n:5', 'n:6', 'n:7']
+  const counted = countedChatStore([1, 2, 3, 4, 5, 6, 7], { stableValues: true })
+  const first = { order, nodes: counted.store }
+  const firstHistory = roomHistoryPlan(first)
+  const firstProgressive = progressivePlan(first)
+
+  counted.set('n:8', node(8))
+  const appended = { order: [...order, 'n:8'], nodes: counted.store }
+  const appendedHistory = roomHistoryPlan(appended)
+  assert.notEqual(appendedHistory, firstHistory)
+  assert.equal(appendedHistory.totalTurns, 8)
+  assert.equal(appendedHistory.hiddenCount, 3)
+  assert.deepEqual(appendedHistory.recentTurns, [4, 5, 6, 7, 8])
+  const appendedProgressive = progressivePlan(appended)
+  assert.notEqual(appendedProgressive, firstProgressive)
+  assert.equal(appendedProgressive.nodesByTurn.get(8).at(-1), counted.byKey.get('n:8'))
+
+  counted.set('n:2', node(2, { visibility: 'hidden' }))
+  const hidden = { order: [...order, 'n:8'], nodes: counted.store }
+  const hiddenHistory = roomHistoryPlan(hidden)
+  assert.notEqual(hiddenHistory, appendedHistory)
+  assert.equal(hiddenHistory.totalTurns, 7)
+  assert.deepEqual(Array.from(hiddenHistory.hiddenTurns).sort((a, b) => a - b), [1, 2, 3])
+  assert.deepEqual(hiddenHistory.recentTurns, [4, 5, 6, 7, 8])
+
+  counted.set('n:8', node(9))
+  const movedTurn = { order: [...order, 'n:8'], nodes: counted.store }
+  const movedHistory = roomHistoryPlan(movedTurn)
+  assert.notEqual(movedHistory, hiddenHistory)
+  assert.equal(movedHistory.totalTurns, 7)
+  assert.deepEqual(movedHistory.recentTurns, [4, 5, 6, 7, 9])
+
+  const reordered = roomHistoryPlan({ order: [...order, 'n:8'].reverse(), nodes: counted.store })
+  assert.deepEqual(reordered.recentTurns, [6, 5, 4, 3, 1])
+  assert.deepEqual(Array.from(reordered.hiddenTurns).sort((a, b) => a - b), [1, 2, 3, 4, 5, 7, 9])
+
+  const valuesCounted = countedChatStore([1, 2, 3, 4, 5, 6, 7])
+  const valuesFirst = { nodes: valuesCounted.store }
+  const valuesHistory = roomHistoryPlan(valuesFirst)
+  const valuesProgressive = progressivePlan(valuesFirst)
+  const valuesOriginalNode = valuesCounted.byKey.get('n:7')
+  assert.deepEqual(valuesHistory.recentTurns, [3, 4, 5, 6, 7])
+  const valuesUpdatedNode = node(7, { data: { blocks: [{ kind: 'text', text: 'late' }] } })
+  valuesCounted.set('n:7', valuesUpdatedNode)
+  const valuesUpdated = { nodes: valuesCounted.store }
+  const nextValuesProgressive = progressivePlan(valuesUpdated)
+  assert.equal(roomHistoryPlan(valuesUpdated), valuesHistory)
+  assert.equal(nextValuesProgressive.turns, valuesProgressive.turns)
+  assert.equal(nextValuesProgressive.nodesByTurn.get(7).at(-1), valuesUpdatedNode)
+  assert.equal(valuesProgressive.nodesByTurn.get(7).at(-1), valuesOriginalNode)
+
+  assert.equal(roomHistoryPlan(null), null)
+  assert.equal(progressivePlan(null), null)
+  const broken = roomHistoryPlan({
+    order: ['x', 'y'],
+    nodes: {
+      get() { throw new Error('missing') },
+      values() { throw new Error('missing') },
+    },
+  })
+  assert.equal(broken.totalTurns, 0)
+  assert.equal(broken.foldable, false)
+  assert.equal(progressivePlan({
+    order: ['dup', 'dup'],
+    nodes: { get: () => node(1) },
+  }).totalTurns, 1)
 })
 
 test('older command-only turns fold together with the older visible turns', (t) => {

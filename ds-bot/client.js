@@ -44486,39 +44486,73 @@ function turnTailTurn(turn) {
   if (Number.isInteger(turn?.turn?.turn)) return turn.turn.turn;
   return void 0;
 }
-function roomHistoryPlan(snapshot, keep = ROOM_HISTORY_KEEP) {
-  if (!snapshot || typeof snapshot !== "object") return null;
-  const limit = Number.isFinite(keep) ? Math.max(0, Math.floor(keep)) : ROOM_HISTORY_KEEP;
-  const nodes = snapshot.nodes;
-  const candidates = [];
-  if (Array.isArray(snapshot.order) && typeof nodes?.get === "function") {
-    for (const key of snapshot.order) {
+var snapshotPlans = /* @__PURE__ */ new WeakMap();
+var normalizedKeep = (keep) => Number.isFinite(keep) ? Math.max(0, Math.floor(keep)) : ROOM_HISTORY_KEEP;
+function valuesTokenOf(nodes) {
+  if (!nodes || nodes instanceof Map || typeof nodes.values !== "function") return null;
+  try {
+    const values = nodes.values();
+    return Array.isArray(values) ? values : null;
+  } catch {
+    return null;
+  }
+}
+function buildSnapshotPlans(nodes, order, keep, valuesToken = null) {
+  const useOrder = Array.isArray(order) && typeof nodes?.get === "function";
+  const keys = useOrder ? order.slice() : null;
+  const nodesAt = [];
+  if (useOrder) {
+    nodesAt.length = keys.length;
+    for (let i = 0; i < keys.length; i += 1) {
       let node;
       try {
-        node = nodes.get(key);
+        node = nodes.get(keys[i]);
       } catch {
         node = void 0;
       }
-      if (node !== void 0 && node !== null) candidates.push(node);
+      nodesAt[i] = node === null ? void 0 : node;
     }
-  } else if (typeof nodes?.values === "function") {
+  } else if (valuesToken !== null || nodes && typeof nodes.values === "function") {
     try {
-      candidates.push(...nodes.values());
+      for (const node of valuesToken !== null ? valuesToken : nodes.values()) nodesAt.push(node === null ? void 0 : node);
     } catch {
     }
   }
+  const turnsAt = [];
+  const visibleAt = new Uint8Array(nodesAt.length);
   const seen = /* @__PURE__ */ new Set();
   const turns2 = [];
   const allTurns = /* @__PURE__ */ new Set();
-  for (const node of candidates) {
+  const keyByTurn = /* @__PURE__ */ new Map();
+  const turnByKey = /* @__PURE__ */ new Map();
+  const nodesByTurn = /* @__PURE__ */ new Map();
+  for (let i = 0; i < nodesAt.length; i += 1) {
+    const node = nodesAt[i];
+    if (node === void 0) continue;
     const turn = chatNodeTurn(node);
-    if (Number.isInteger(turn)) allTurns.add(turn);
-    if (!isVisibleChatNode(node)) continue;
-    if (!Number.isInteger(turn) || seen.has(turn)) continue;
-    seen.add(turn);
-    turns2.push(turn);
+    const visible = isVisibleChatNode(node);
+    turnsAt[i] = turn;
+    visibleAt[i] = visible ? 1 : 0;
+    if (Number.isInteger(turn)) {
+      allTurns.add(turn);
+      if (useOrder) {
+        const key = keys[i];
+        if (!keyByTurn.has(turn)) keyByTurn.set(turn, key);
+        if (key !== void 0 && key !== null) turnByKey.set(String(key), turn);
+      }
+      let bucket = nodesByTurn.get(turn);
+      if (bucket === void 0) {
+        bucket = [];
+        nodesByTurn.set(turn, bucket);
+      }
+      bucket.push(node);
+    }
+    if (visible && Number.isInteger(turn) && !seen.has(turn)) {
+      seen.add(turn);
+      turns2.push(turn);
+    }
   }
-  const split2 = Math.max(0, turns2.length - limit);
+  const split2 = Math.max(0, turns2.length - keep);
   const older = turns2.slice(0, split2);
   const recentTurns = turns2.slice(split2);
   let hiddenTurns = EMPTY_TURN_SET;
@@ -44532,13 +44566,149 @@ function roomHistoryPlan(snapshot, keep = ROOM_HISTORY_KEEP) {
     }
     hiddenTurns = hidden;
   }
-  return {
+  const history = {
     totalTurns: turns2.length,
     hiddenTurns,
     hiddenCount: hiddenTurns.size,
     foldable: older.length > 0,
     recentTurns
   };
+  const rankByTurn = /* @__PURE__ */ new Map();
+  for (let index = 0; index < turns2.length; index += 1) rankByTurn.set(turns2[index], index);
+  const progressive = {
+    turns: turns2,
+    totalTurns: turns2.length,
+    rankByTurn,
+    keyByTurn,
+    turnByKey,
+    nodesByTurn,
+    recentTurns: history.recentTurns,
+    hiddenTurns: history.hiddenTurns,
+    hiddenCount: history.hiddenCount
+  };
+  return { useOrder, keys, nodesAt, turnsAt, visibleAt, plan: { history, progressive } };
+}
+function refreshSnapshotPlans(entry, snapshot, nodes, order, token) {
+  const useOrder = Array.isArray(order) && typeof nodes?.get === "function";
+  if (useOrder !== entry.useOrder) return null;
+  const changes = [];
+  if (useOrder) {
+    const keys = entry.keys;
+    if (order.length !== keys.length) return null;
+    for (let i = 0; i < keys.length; i += 1) {
+      const key = order[i];
+      if (key !== keys[i]) return null;
+      let node;
+      try {
+        node = nodes.get(key);
+      } catch {
+        node = void 0;
+      }
+      if (node === null) node = void 0;
+      const previous = entry.nodesAt[i];
+      if (node === previous) continue;
+      const turn = node === void 0 ? void 0 : chatNodeTurn(node);
+      const visible = node === void 0 ? 0 : isVisibleChatNode(node) ? 1 : 0;
+      if (turn !== entry.turnsAt[i] || visible !== entry.visibleAt[i]) return null;
+      changes.push({ index: i, previous, next: node, turn });
+    }
+  } else {
+    if (token !== null && entry.valuesToken === token) {
+      entry.snapshot = snapshot;
+      return entry.plan;
+    }
+    const values = [];
+    try {
+      if (token !== null) {
+        for (const node of token) values.push(node === null ? void 0 : node);
+      } else if (nodes && typeof nodes.values === "function") {
+        for (const node of nodes.values()) values.push(node === null ? void 0 : node);
+      }
+    } catch {
+      return null;
+    }
+    if (values.length !== entry.nodesAt.length) return null;
+    for (let i = 0; i < values.length; i += 1) {
+      const node = values[i];
+      const previous = entry.nodesAt[i];
+      if (node === previous) continue;
+      const turn = node === void 0 ? void 0 : chatNodeTurn(node);
+      const visible = node === void 0 ? 0 : isVisibleChatNode(node) ? 1 : 0;
+      if (turn !== entry.turnsAt[i] || visible !== entry.visibleAt[i]) return null;
+      changes.push({ index: i, previous, next: node, turn });
+    }
+  }
+  if (changes.length > 0) {
+    let nextNodesByTurn = null;
+    let clonedBuckets = null;
+    for (const change of changes) {
+      if (!Number.isInteger(change.turn)) continue;
+      const previousBucket = entry.plan.progressive.nodesByTurn.get(change.turn);
+      const at3 = previousBucket === void 0 ? -1 : previousBucket.indexOf(change.previous);
+      if (at3 < 0) return null;
+      if (nextNodesByTurn === null) nextNodesByTurn = new Map(entry.plan.progressive.nodesByTurn);
+      if (clonedBuckets === null) clonedBuckets = /* @__PURE__ */ new Map();
+      let bucket = clonedBuckets.get(change.turn);
+      if (bucket === void 0) {
+        bucket = previousBucket.slice();
+        clonedBuckets.set(change.turn, bucket);
+        nextNodesByTurn.set(change.turn, bucket);
+      }
+      bucket[at3] = change.next;
+    }
+    for (const change of changes) entry.nodesAt[change.index] = change.next;
+    if (nextNodesByTurn !== null) {
+      const progressive = { ...entry.plan.progressive, nodesByTurn: nextNodesByTurn };
+      entry.plan = { history: entry.plan.history, progressive };
+    }
+  }
+  entry.order = useOrder ? order : entry.order;
+  if (!useOrder) entry.valuesToken = token;
+  entry.snapshot = snapshot;
+  return entry.plan;
+}
+function chatSnapshotPlans(snapshot, keep = ROOM_HISTORY_KEEP) {
+  if (!snapshot || typeof snapshot !== "object") return null;
+  const limit = normalizedKeep(keep);
+  const nodes = snapshot.nodes;
+  const order = snapshot.order;
+  const useOrder = Array.isArray(order) && typeof nodes?.get === "function";
+  const cacheable = nodes !== null && (typeof nodes === "object" || typeof nodes === "function");
+  const entry = cacheable ? snapshotPlans.get(nodes) : void 0;
+  let token = null;
+  let tokenRead = false;
+  if (entry !== void 0 && entry.keep === limit) {
+    if (entry.snapshot === snapshot) return entry.plan;
+    if (!useOrder && cacheable) {
+      token = valuesTokenOf(nodes);
+      tokenRead = true;
+    }
+    const refreshed = refreshSnapshotPlans(entry, snapshot, nodes, order, token);
+    if (refreshed !== null) return refreshed;
+  }
+  if (!useOrder && cacheable && !tokenRead) token = valuesTokenOf(nodes);
+  const built = buildSnapshotPlans(nodes, order, limit, token);
+  if (!cacheable) return built.plan;
+  snapshotPlans.set(nodes, {
+    keep: limit,
+    snapshot,
+    useOrder: built.useOrder,
+    order: built.useOrder ? order : null,
+    keys: built.keys,
+    nodesAt: built.nodesAt,
+    turnsAt: built.turnsAt,
+    visibleAt: built.visibleAt,
+    valuesToken: token,
+    plan: built.plan
+  });
+  return built.plan;
+}
+function roomHistoryPlan(snapshot, keep = ROOM_HISTORY_KEEP) {
+  const plans = chatSnapshotPlans(snapshot, keep);
+  return plans === null ? null : plans.history;
+}
+function sharedSnapshotPlans(snapshot, keep = ROOM_HISTORY_KEEP) {
+  return chatSnapshotPlans(snapshot, keep);
 }
 function roomHistoryPlanIsEmpty(plan) {
   return plan !== null && plan !== void 0 && plan.totalTurns === 0;
@@ -45356,66 +45526,9 @@ var EMPTY_PROGRESSIVE = Object.freeze({
   pendingCount: 0
 });
 function progressivePlan(snapshot, keep = ROOM_HISTORY_KEEP) {
-  const history = roomHistoryPlan(snapshot, keep);
-  if (!snapshot || !history) return null;
-  const nodes = snapshot.nodes;
-  const keyByTurn = /* @__PURE__ */ new Map();
-  const turnByKey = /* @__PURE__ */ new Map();
-  const nodesByTurn = /* @__PURE__ */ new Map();
-  const seen = /* @__PURE__ */ new Set();
-  const turns2 = [];
-  const candidates = [];
-  if (Array.isArray(snapshot.order) && typeof nodes?.get === "function") {
-    for (const key of snapshot.order) {
-      let node;
-      try {
-        node = nodes.get(key);
-      } catch {
-        node = void 0;
-      }
-      if (node === void 0 || node === null) continue;
-      candidates.push({ key, node });
-      const turn = chatNodeTurn(node);
-      if (Number.isInteger(turn)) {
-        if (!keyByTurn.has(turn)) keyByTurn.set(turn, key);
-        if (key !== void 0 && key !== null) turnByKey.set(String(key), turn);
-      }
-    }
-  } else if (typeof nodes?.values === "function") {
-    try {
-      for (const node of nodes.values()) {
-        if (node === void 0 || node === null) continue;
-        candidates.push({ key: void 0, node });
-      }
-    } catch {
-    }
-  }
-  for (const { node } of candidates) {
-    const turn = chatNodeTurn(node);
-    if (!Number.isInteger(turn)) continue;
-    let bucket = nodesByTurn.get(turn);
-    if (bucket === void 0) {
-      bucket = [];
-      nodesByTurn.set(turn, bucket);
-    }
-    bucket.push(node);
-    if (!isVisibleChatNode(node) || seen.has(turn)) continue;
-    seen.add(turn);
-    turns2.push(turn);
-  }
-  const rankByTurn = /* @__PURE__ */ new Map();
-  for (let index = 0; index < turns2.length; index += 1) rankByTurn.set(turns2[index], index);
-  return {
-    turns: turns2,
-    totalTurns: turns2.length,
-    rankByTurn,
-    keyByTurn,
-    turnByKey,
-    nodesByTurn,
-    recentTurns: history.recentTurns,
-    hiddenTurns: history.hiddenTurns,
-    hiddenCount: history.hiddenCount
-  };
+  const plans = sharedSnapshotPlans(snapshot, keep);
+  if (!snapshot || plans === null) return null;
+  return plans.progressive;
 }
 function nodeIsLive(node, kind) {
   if (!node || typeof node !== "object") return false;

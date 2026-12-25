@@ -1,7 +1,7 @@
 import { createElement as h } from 'react'
 import { bareToolName } from '../shared/meta-tools.js'
 import { estimateBubbleSize } from './lazy-render.js'
-import { chatNodeTurn, isVisibleChatNode, ROOM_HISTORY_KEEP, roomHistoryDecision, roomHistoryPlan, roomHistoryPlanIsEmpty, turnTailTurn } from './room-history.js'
+import { chatNodeTurn, ROOM_HISTORY_KEEP, roomHistoryDecision, roomHistoryPlanIsEmpty, sharedSnapshotPlans, turnTailTurn } from './room-history.js'
 import { createSource } from './sources.js'
 import { contentText } from './text.js'
 import { CARD_TOOLS, EVENT_TOOLS } from './transcript-compaction.js'
@@ -30,61 +30,9 @@ export const EMPTY_PROGRESSIVE = Object.freeze({
 })
 
 export function progressivePlan(snapshot, keep = ROOM_HISTORY_KEEP) {
-  const history = roomHistoryPlan(snapshot, keep)
-  if (!snapshot || !history) return null
-  const nodes = snapshot.nodes
-  const keyByTurn = new Map()
-  const turnByKey = new Map()
-  const nodesByTurn = new Map()
-  const seen = new Set()
-  const turns = []
-  const candidates = []
-  if (Array.isArray(snapshot.order) && typeof nodes?.get === 'function') {
-    for (const key of snapshot.order) {
-      let node
-      try { node = nodes.get(key) } catch { node = undefined }
-      if (node === undefined || node === null) continue
-      candidates.push({ key, node })
-      const turn = chatNodeTurn(node)
-      if (Number.isInteger(turn)) {
-        if (!keyByTurn.has(turn)) keyByTurn.set(turn, key)
-        if (key !== undefined && key !== null) turnByKey.set(String(key), turn)
-      }
-    }
-  } else if (typeof nodes?.values === 'function') {
-    try {
-      for (const node of nodes.values()) {
-        if (node === undefined || node === null) continue
-        candidates.push({ key: undefined, node })
-      }
-    } catch { /* snapshot still loading */ }
-  }
-  for (const { node } of candidates) {
-    const turn = chatNodeTurn(node)
-    if (!Number.isInteger(turn)) continue
-    let bucket = nodesByTurn.get(turn)
-    if (bucket === undefined) {
-      bucket = []
-      nodesByTurn.set(turn, bucket)
-    }
-    bucket.push(node)
-    if (!isVisibleChatNode(node) || seen.has(turn)) continue
-    seen.add(turn)
-    turns.push(turn)
-  }
-  const rankByTurn = new Map()
-  for (let index = 0; index < turns.length; index += 1) rankByTurn.set(turns[index], index)
-  return {
-    turns,
-    totalTurns: turns.length,
-    rankByTurn,
-    keyByTurn,
-    turnByKey,
-    nodesByTurn,
-    recentTurns: history.recentTurns,
-    hiddenTurns: history.hiddenTurns,
-    hiddenCount: history.hiddenCount,
-  }
+  const plans = sharedSnapshotPlans(snapshot, keep)
+  if (!snapshot || plans === null) return null
+  return plans.progressive
 }
 
 function nodeIsLive(node, kind) {
