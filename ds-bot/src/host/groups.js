@@ -197,9 +197,9 @@ export const referenceNote = references => (references?.length
   ? `Conversations the user referenced in this round:\n\n${references.map(reference => reference.text).join('\n\n')}`
   : '')
 
-const ROOM_LAYERS = 'Layered replies: when you post a full result or a longer answer for the user, start with <summary>...</summary> holding a 1-3 line, conclusion-first summary (result, key numbers, risks, anything awaiting a decision), then <detail>...</detail> holding the complete answer: process, evidence, commands, file paths, data, caveats. The chat shows only the summary until the user expands it, while other members and history keep the whole detail, so never shorten or omit facts, code, or numbers in the detail. Put the tags on their own lines. Do not use the tags for short acknowledgements or progress notes, or whenever you ask the user something, need a decision or approval, report a blocker or failure, present or attach files, or @mention the user: write those as plain text. Mentioning other group Bots in the detail does not prevent layering.'
+const ROOM_LAYERS = 'Layered replies: when you post a full result or a longer answer for the user, start with <summary>...</summary> holding a 1-3 line, conclusion-first summary (result, key numbers, risks, anything awaiting a decision), then <detail>...</detail> holding the complete answer: process, evidence, commands, file paths, data, caveats. The chat shows only the summary until the user expands it, while other members and history keep the whole detail, so never shorten or omit facts, code, or numbers in the detail. Put the tags on their own lines. Do not use the tags for short acknowledgements or progress notes, or whenever you ask the user something, need a decision or approval, report a blocker or failure, present or attach files, or @mention the user: write those as plain text. Mentioning other group Bots in the detail does not prevent layering. delegate_work goals post to the group where the user reads them too: keep a short goal plain, or write a long goal itself starting directly with <summary>...</summary> (1-3 conclusion-first lines) then <detail>...</detail> (full self-contained task detail); the @target mention is added to summary and full text for you. The same no-tags exceptions apply inside goal (progress notes in your own reply stay plain, and a short goal needs no tags).'
 const ROOM_REPLY = `Reply with your message for the group, no name prefix: in a discussion, one or two short messages. When you are asked to do something, call your first tool in the same step as your opening note — if you stop without a tool call, your turn ends and no work runs. The group does not wait for you and sees what you write while you work: say what you will do, write again only when something matters, and end with the result, never a promise to do it later. Reply [PASS] to stay silent when you have nothing new to add or the message is for someone else. ${ROOM_LAYERS}`
-const ROOM_REPLY_COMPACT = 'Reply for the group (no name prefix; [PASS] to stay silent). Full results: <summary>...</summary> (1-3 conclusion-first lines shown first) then <detail>...</detail> (complete content, never shortened); short, user-action, file, or @user replies stay plain text. Mentioning other group Bots in the detail does not prevent layering.'
+const ROOM_REPLY_COMPACT = 'Reply for the group (no name prefix; [PASS] to stay silent). Full results: <summary>...</summary> (1-3 conclusion-first lines shown first) then <detail>...</detail> (complete content, never shortened); short, user-action, file, or @user replies stay plain text. Mentioning other group Bots in the detail does not prevent layering. Long delegate_work goals also show to the user: start goal with <summary>...</summary> then <detail>...</detail> (or keep goal short); @target is added to summary for you.'
 const ROOM_CALLS = 'Use delegate_work to assign tasks to group members; their results return to you automatically once finished. Plain "@Name" in your message text is display-only and never wakes or delegates to other members.'
 
 const slotLabel = (slot, self) => {
@@ -10553,11 +10553,12 @@ export function install(rt) {
   }
 
   async function postToRoom(room, sender, text, extra = {}, files = []) {
-    const split = splitLayeredReply(text)
+    const lead = typeof extra.layerLead === 'string' ? extra.layerLead : ''
+    const split = splitLayeredReply(text, lead === '' ? undefined : { lead })
     if (split !== null) text = split.text
     const summary = extra.keepFull === true || split === null ? undefined : split.summary
     text = rt.redactGroupVault?.(rt.sessionOfRoom(room), text, { storage: true }) ?? text
-    const { imOrigin, callerOrigin, called, externalInviteReply, keepFull: _keepFull, ...postExtra } = extra
+    const { imOrigin, callerOrigin, called, externalInviteReply, keepFull: _keepFull, layerLead: _layerLead, ...postExtra } = extra
     const stopGen = roomStopGen.get(room.id) ?? 0
     const presented = presentedFiles(postExtra.presented)
     if (presented.length > 0) postExtra.presented = presented
@@ -10823,7 +10824,7 @@ export function install(rt) {
       }
       const msg = createUserMessage({
         content: [{ type: 'text', text: `[Group post from ${sender.name}]\n${text}` }, ...files.map(attachment => ({ type: 'file', attachment }))],
-        source: { kind: SOURCE_KIND, form: 'relay', role: 'post', exchangeId, stopGen: roomStopGen.get(room.id) ?? 0, senderName: sender.name, senderSessionId: sender.id, roomId: room.id, ...(openingBotPost ? { openingPost: true } : {}), ...postExtra },
+        source: { kind: SOURCE_KIND, form: 'relay', role: 'post', exchangeId, stopGen: roomStopGen.get(room.id) ?? 0, senderName: sender.name, senderSessionId: sender.id, roomId: room.id, ...(openingBotPost ? { openingPost: true } : {}), ...postExtra, ...(summary === undefined ? {} : { summary }) },
       })
       agent.followup(msg)
       enqueued = true

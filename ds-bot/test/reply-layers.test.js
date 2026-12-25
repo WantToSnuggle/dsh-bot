@@ -97,6 +97,30 @@ test('splitLayeredReply parses summary + detail, tolerates markup and keeps ever
   assert.equal(tail.detail, 'D\n尾注')
 })
 
+test('splitLayeredReply accepts an optional lead mention and keeps it in summary and text', () => {
+  const expected = { summary: '@Writer 请复核报告', detail: '核对 12.5% 明细', text: '@Writer 请复核报告\n\n核对 12.5% 明细' }
+  for (const raw of [
+    '<summary>请复核报告</summary>\n<detail>核对 12.5% 明细</detail>',
+    '@Writer <summary>请复核报告</summary>\n<detail>核对 12.5% 明细</detail>',
+    '@Writer\n<summary>请复核报告</summary>\n<detail>核对 12.5% 明细</detail>',
+  ]) {
+    assert.deepEqual(splitLayeredReply(raw, { lead: '@Writer' }), expected)
+  }
+  // Without `lead`, ordinary parsing still requires <summary> at offset 0.
+  assert.equal(splitLayeredReply('@Writer <summary>请复核报告</summary>\n<detail>核对 12.5% 明细</detail>'), null)
+  assert.equal(splitLayeredReply('@Writer 请直接做这件事', { lead: '@Writer' }), null)
+  // A summary that already names the target keeps it once instead of prepending a duplicate.
+  assert.deepEqual(
+    splitLayeredReply('<summary>请 @Writer 复核报告</summary>\n<detail>核对 12.5% 明细</detail>', { lead: '@Writer' }),
+    { summary: '请 @Writer 复核报告', detail: '核对 12.5% 明细', text: '请 @Writer 复核报告\n\n核对 12.5% 明细' },
+  )
+  // Another mention sharing the prefix (@All vs @Al) is not mistaken for the target mention.
+  assert.deepEqual(
+    splitLayeredReply('<summary>请 @All 知悉本次安排</summary>\n<detail>同步一下</detail>', { lead: '@Al' }),
+    { summary: '@Al 请 @All 知悉本次安排', detail: '同步一下', text: '@Al 请 @All 知悉本次安排\n\n同步一下' },
+  )
+})
+
 test('splitLayeredReply rejects anything that is not the exact layered shape', () => {
   for (const raw of [
     '',
@@ -461,6 +485,42 @@ test('host applies B1 layered summary exceptions end to end', async (t) => {
   }
 })
 
+test('postToRoom honors layerLead for delegated goals while keeping keepFull and summaryAllowed exceptions', async (t) => {
+  const host = await startHost(t)
+  const { rt } = host
+  rt.ledger.open('group-r1')
+  rt.ledger.append('group-r1', { event: 'anchor', id: 'anchor-1', from: 'r1', time: Date.now() })
+  const room = rt.roomOf('r1')
+  const sender = rt.botOf('d')
+
+  const layered = await rt.postToRoom(room, sender, '<summary>请复核报告。</summary>\n<detail>核对 12.5% 明细，文件见 docs/report.md。</detail>', { route: { kind: 'visible' }, externalPost: true, layerLead: '@Writer' })
+  const record = rt.ledger.records('group-r1').find(item => item.seq === layered.seq)
+  assert.equal(record.text, '@Writer 请复核报告。\n\n核对 12.5% 明细，文件见 docs/report.md。')
+  assert.equal(record.summary, '@Writer 请复核报告。')
+  assert.deepEqual(record.mentionRefs, [{ start: 0, end: 7, botId: 'b' }])
+  const [row] = rt.groupRows('r1', record.seq, record.seq)
+  assert.equal(row.summary, '@Writer 请复核报告。')
+  assert.deepEqual(row.mentionRefs, [{ start: 0, end: 7, botId: 'b' }])
+
+  // keepFull (interim/forced full) strips tags from text but never attaches a summary.
+  const kept = await rt.postToRoom(room, sender, '<summary>进行中</summary>\n<detail>仍在核对明细</detail>', { route: { kind: 'visible' }, externalPost: true, layerLead: '@Writer', keepFull: true })
+  const keptRecord = rt.ledger.records('group-r1').find(item => item.seq === kept.seq)
+  assert.equal(keptRecord.summary, undefined)
+  assert.equal(keptRecord.text, '@Writer 进行中\n\n仍在核对明细')
+
+  // User-directed / blocker exceptions inside a delegated goal still keep full text, tags removed.
+  const asked = await rt.postToRoom(room, sender, '<summary>方案已整理好。</summary>\n<detail>@用户 请确认是否发布，@Writer 先待命。</detail>', { route: { kind: 'visible' }, externalPost: true, layerLead: '@Writer' })
+  const askedRecord = rt.ledger.records('group-r1').find(item => item.seq === asked.seq)
+  assert.equal(askedRecord.summary, undefined)
+  assert.equal(askedRecord.text, '@Writer 方案已整理好。\n\n@用户 请确认是否发布，@Writer 先待命。')
+
+  const delegateTool = rt.teamTools.find(entry => entry.name === 'delegate_work')
+  assert.match(delegateTool.description, /<summary>\/<detail>/)
+  const goalDescription = delegateTool.parameters.properties.goal.description
+  assert.match(goalDescription, /start the goal itself with <summary>\.\.\.<\/summary>/)
+  assert.match(goalDescription, /@target mention is added to both summary and full text automatically/)
+})
+
 test('host member turn streams full interim text, collapses the final reply, and teaches the convention in the prompt', async (t) => {
   const host = await startHost(t)
   const { rt } = host
@@ -472,6 +532,8 @@ test('host member turn streams full interim text, collapses the final reply, and
   assert.match(prompt, /<summary>\.\.\.<\/summary>/)
   assert.match(prompt, /<detail>\.\.\.<\/detail>/)
   assert.match(prompt, /Mentioning other group Bots in the detail does not prevent layering\./)
+  assert.match(prompt, /delegate_work goals post to the group where the user reads them too/)
+  assert.match(prompt, /the @target mention is added to summary and full text for you/)
   host.begin('gb')
   const waiter = [...rt.roomWaiters.values()].find(item => item.botId === 'b')
   assert.ok(waiter, 'Writer turn registered its room waiter')

@@ -7,6 +7,8 @@ const SUMMARY_CLOSE = /<\/summary>/i
 const DETAIL_OPEN = /^\s*<detail>/i
 const DETAIL_CLOSE = /<\/detail>/gi
 
+const escapeRegExp = value => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+
 function findClosingBackticks(line, from, len) {
   for (let i = from; i < line.length;) {
     if (line[i] !== '`') { i += 1; continue }
@@ -76,10 +78,13 @@ function lastDetailClose(body) {
 }
 
 // Parses `<summary>…</summary>` followed by `<detail>…</detail>` at the very start of a reply.
+// `lead` (e.g. `@Writer` on a delegated goal) is accepted in front of the tags and kept in the
+// summary and full text, because callInGroup prefixes it and the reader needs to see who it is for.
 // Returns null for anything else so ordinary text (and old messages) stays untouched.
-export function splitLayeredReply(raw) {
+export function splitLayeredReply(raw, { lead = '' } = {}) {
   if (typeof raw !== 'string' || raw === '') return null
-  const text = raw.replace(/\r\n?/g, '\n').trim()
+  let text = raw.replace(/\r\n?/g, '\n').trim()
+  if (lead !== '') text = text.replace(new RegExp(`^${escapeRegExp(lead)}(?=\\s|$)`), '').trimStart()
   if (!SUMMARY_OPEN.test(text)) return null
   const open = text.indexOf('>') + 1
   const closeMatch = SUMMARY_CLOSE.exec(text.slice(open))
@@ -96,7 +101,9 @@ export function splitLayeredReply(raw) {
   const end = lastDetailClose(body)
   const detail = (end === -1 ? body : `${body.slice(0, end)}${body.slice(end + 9)}`).trim()
   if (detail === '') return null
-  return { summary, detail, text: `${summary}\n\n${detail}` }
+  const hasLead = lead !== '' && new RegExp(`(^|[^\\p{L}\\p{N}_])${escapeRegExp(lead)}(?![\\p{L}\\p{N}_])`, 'u').test(summary)
+  const outSummary = lead !== '' && !hasLead ? `${lead} ${summary}` : summary
+  return { summary: outSummary, detail, text: `${outSummary}\n\n${detail}` }
 }
 
 // Replies that ask something of the user stay plain: they are the user's to act on.

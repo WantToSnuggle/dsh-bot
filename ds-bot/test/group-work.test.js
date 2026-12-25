@@ -391,6 +391,96 @@ test('same-room post_to_group points the Bot to delegate_work, which calls the m
   assert.deepEqual([host.agentOf('b').calls, host.agentOf('gc').calls], [[], []])
 })
 
+test('delegate_work layered goals keep @target in summary, clean full text, and mention refs in a real group round', async (t) => {
+  const S = '请复核季度报告。'
+  const D = '逐项核对 12.5% 增长率与明细表，完整底稿在 docs/report.md。'
+  const scenarios = [
+    {
+      name: 'tagged goal without @ gets @Writer prepended to summary and text',
+      goal: `<summary>${S}</summary>\n<detail>${D}</detail>`,
+      marker: D,
+      summary: `@Writer ${S}`,
+      text: `@Writer ${S}\n\n${D}`,
+    },
+    {
+      name: 'alreadyCalls via @Writer inside detail still puts @Writer into summary',
+      goal: `<summary>${S}</summary>\n<detail>${D} 参考 @Writer 上次结论。</detail>`,
+      marker: D,
+      summary: `@Writer ${S}`,
+      text: `@Writer ${S}\n\n${D} 参考 @Writer 上次结论。`,
+    },
+    {
+      name: 'goal that already starts with @Writer before tags is not duplicated',
+      goal: `@Writer <summary>${S}</summary>\n<detail>${D}</detail>`,
+      marker: D,
+      summary: `@Writer ${S}`,
+      text: `@Writer ${S}\n\n${D}`,
+    },
+    {
+      name: 'plain goal without tags keeps legacy plain delegation text and no summary',
+      goal: '把季度报告核对一遍',
+      marker: '把季度报告核对一遍',
+      summary: undefined,
+      text: '@Writer 把季度报告核对一遍',
+    },
+    {
+      name: '@用户 exception inside delegated goal keeps full clean text without summary',
+      goal: `<summary>${S}</summary>\n<detail>@用户 请先确认口径；${D}</detail>`,
+      marker: D,
+      summary: undefined,
+      text: `@Writer ${S}\n\n@用户 请先确认口径；${D}`,
+    },
+    {
+      name: 'blocker in detail keeps full clean text without summary',
+      goal: `<summary>核对已启动。</summary>\n<detail>部署失败：端口被占用；${D}</detail>`,
+      marker: D,
+      summary: undefined,
+      text: `@Writer 核对已启动。\n\n部署失败：端口被占用；${D}`,
+    },
+  ]
+
+  for (const [index, sc] of scenarios.entries()) {
+    const host = await start(t)
+    const first = host.round(`delegate-layer-${index}`, host.say('@Chief 安排一下核对任务'))
+    await until(() => host.agentOf('ga').calls.length === 1)
+    host.begin('ga')
+    const sent = await host.tool('delegate_work', { to: 'Writer', goal: sc.goal }, 'ga')
+    assert.match(sent, /^Called Writer in "Ops"/, sc.name)
+    host.finish('ga', '[PASS]')
+    await until(() => host.agentOf('gb').calls.length === 1)
+    const delivered = host.begin('gb')
+    assert.ok(text(delivered).includes(sc.text), `${sc.name}: target member receives the full clean text`)
+    host.finish('gb', '@Chief 核对完成，底稿无误。')
+    await until(() => host.agentOf('ga').calls.length === 2)
+    host.begin('ga')
+    host.finish('ga', '[PASS]')
+    await waitRound(first)
+
+    const records = rt.ledger.records('group-r1').filter(item => item.botId === 'a' && typeof item.text === 'string' && item.text.includes(sc.marker))
+    assert.equal(records.length, 1, `${sc.name}: exactly one delegation record in ledger`)
+    const record = records[0]
+    assert.equal(record.text, sc.text, `${sc.name}: ledger text is tag-free full text`)
+    assert.equal(record.summary, sc.summary, `${sc.name}: ledger summary keeps @Writer`)
+    assert.ok(!record.text.includes('<summary>') && !record.text.includes('<detail>'))
+    const [row] = rt.groupRows('r1', record.seq, record.seq)
+    assert.equal(row.text, sc.text)
+    assert.equal(row.summary, sc.summary)
+    const logged = rt.roomOf('r1').log.find(line => line.seq === record.seq)
+    assert.equal(logged?.text, sc.text, `${sc.name}: room log context keeps full text`)
+    if (sc.summary === undefined) {
+      assert.equal('summary' in record, false)
+      assert.equal('summary' in row, false)
+    }
+    const refs = record.mentionRefs ?? []
+    assert.ok(refs.length >= 1, `${sc.name}: mentionRefs captured`)
+    for (const ref of refs) {
+      assert.equal(record.text.slice(ref.start, ref.end), '@Writer', `${sc.name}: mentionRefs offsets follow clean text`)
+    }
+    assert.ok(refs.some(ref => ref.start === 0), `${sc.name}: summary-start @Writer is mentioned at offset 0`)
+    assert.deepEqual(row.mentionRefs, record.mentionRefs)
+  }
+})
+
 for (const entry of ['cancel_work', 'cancelWorkByUser', 'abandonWork', 'stop_bot', 'deleteBot']) {
   test(`work cancellation stops a committed direct group delegation via ${entry}`, async (t) => {
     const host = await start(t)

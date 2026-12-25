@@ -3362,6 +3362,7 @@ export function install(rt) {
             ...(presented.length > 0 ? { presented } : {}),
             botId: source.senderSessionId,
             name: source.senderName,
+            ...(typeof source.summary === 'string' && source.summary !== '' ? { summary: source.summary } : {}),
             reportBack: source.reportBack === true,
             ...(source.externalPost === true ? { externalPost: true } : {}),
             ...(source.exchangeId ? { exchangeId: source.exchangeId } : {}),
