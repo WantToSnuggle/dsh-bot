@@ -46,6 +46,7 @@ import { collectCandidateSkillNames, compactColdCacheSurface, renderCanonicalSki
 import { installSkillCatalogDiff } from './skill-catalog-diff.js'
 import { installToolResultNormalizer } from './tool-result-normalize.js'
 import { compressedRelayPreview, parseReplies, presentedFileName, presentedFiles, relayRange, stackReplies } from '../shared/group-replies.js'
+import { summaryAllowed } from '../shared/reply-layers.js'
 import { CHECKPOINT_PROMPT, DEFAULT_CHECK_RATIO, STEWARD_SYSTEM, checkpointCount, checkpointTail, checkpointTailNote, checkpointText, extractOpenThreads, parseDecision, selectRetainedRange, stewardRequest } from './steward.js'
 import { RESUME_DELAY_MS } from './resume.js'
 import { isRelayToolCall } from './room-message.js'
@@ -7684,7 +7685,7 @@ export function install(rt) {
           ? (preview === undefined ? null : rt.groupRelayReplies(partId, preview)) ?? parseReplies(text).replies
           : room === undefined ? [] : rt.groupRows(room.id, range.from, range.to, range.anchor)
         const callId = typeof message?.toolCallId === 'string' && message.toolCallId !== '' ? message.toolCallId : undefined
-        for (const { reply, index, texts, roomSeqs, files, time, duration, claims, changes, mentionRefsByText, mentionTimesByText } of stackReplies(replies)) {
+        for (const { reply, index, texts, summaries, roomSeqs, files, time, duration, claims, changes, mentionRefsByText, mentionTimesByText } of stackReplies(replies)) {
           // Reply rows take the reply's own time, and no seq: several rows share
           // the result event's seq, which the chat keys a post's anchor by.
           const item = { time: time ?? reply.time ?? event.time }
@@ -7698,6 +7699,8 @@ export function install(rt) {
               botId: reply.botId ?? null,
               name: reply.name ?? null,
               texts: texts.map(safeText),
+              // summaries from stackReplies already line up with texts by index.
+              ...(summaries.some(summary => summary !== undefined) ? { summaries } : {}),
               ...(mentionTimesByText.length > 1 ? { mentionTimesByText } : {}),
               ...(mentionRefsByText === undefined ? {} : { mentionRefsByText }),
               ...(files.length > 0 ? { presented: files.map(fileMetadata) } : {}),
@@ -7751,6 +7754,9 @@ export function install(rt) {
         const file = source.length === undefined ? undefined : content.find(block => block?.type === 'file')?.attachment
         const presented = presentedFiles(source.presented).map(fileMetadata)
         const mentionRefs = rt.sessionMentionRefs?.(partId, event.seq)
+        const text = safeText(textOf(content).replace(/^\[Group post from (?:[^\r\n]*\]\r?\n|[^\]\r\n]*\])/, ''))
+        // postToRoom records source.summary before appendLine's summaryAllowed gate runs.
+        const summary = summaryAllowed({ summary: source.summary, text, hasFiles: file !== undefined || presented.length > 0 }) ? source.summary : undefined
         stamp(event, {
           kind: 'post',
           botId: source.senderSessionId ?? null,
@@ -7758,7 +7764,8 @@ export function install(rt) {
           ...(typeof source.exchangeId === 'string' && source.exchangeId !== '' ? { messageId: `post:${source.exchangeId}` } : {}),
           ...(source.claims === undefined ? {} : { claims: source.claims }),
           ...(source.changes === undefined ? {} : { changes: source.changes }),
-          text: safeText(textOf(content).replace(/^\[Group post from (?:[^\r\n]*\]\r?\n|[^\]\r\n]*\])/, '')),
+          text,
+          ...(summary !== undefined ? { summary } : {}),
           ...(mentionRefs === undefined ? {} : { mentionRefs }),
           ...(file ? {
             file,

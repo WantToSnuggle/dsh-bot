@@ -12,6 +12,7 @@ import ReactDOM from 'react-dom'
 import { createRoot } from 'react-dom/client'
 import { build } from 'esbuild'
 import { createRuntime } from '../index.js'
+import { install as installParts } from '../src/host/parts.js'
 import { FALLBACK_SUMMARY_MAX_CHARS, FALLBACK_SUMMARY_MAX_LINES, FALLBACK_SUMMARY_MIN_CHARS, FALLBACK_SUMMARY_MIN_LINES, addressedToUser, fallbackReplySummary, layerBotReply, needsLayeredReplyFormat, needsUserAttention, splitLayeredReply, summaryAllowed } from '../src/shared/reply-layers.js'
 import { stackReplies } from '../src/shared/group-replies.js'
 import { highlightMessage } from '../src/client/message-jump.js'
@@ -996,4 +997,101 @@ test('search finds detail text while collapsed and a jump opens the bubble', asy
   assert.equal(document.querySelector('.bt-bubble').getAttribute('data-bt-layer'), 'open')
   assert.ok(document.querySelector('.bt-bubble').textContent.includes('Detail marker'))
   assert.ok(scrolled >= 1, 'the opened row is scrolled into view')
+})
+
+const postProjector = () => {
+  const rt = {
+    ctx: { on() {}, effect() {}, get() {} },
+    config: {},
+    state: { exchangeTurns: {} },
+    chatOwners: new Map(),
+    pastOwners: new Map(),
+    roomOf: id => (id === 'r1' || id === 'room-s1' ? { id: 'r1', name: 'Ops' } : undefined),
+    botOf: () => undefined,
+    projectScheduleContent: (sessionId, content) => content,
+  }
+  installParts(rt)
+  return rt
+}
+
+const postEvent = (seq, source, body, extraBlocks = []) => ({
+  type: 'user/message',
+  seq,
+  time: seq * 1000,
+  data: {
+    content: [{ type: 'text', text: `[Group post from ${source.senderName ?? 'Chief'}]\n${body}` }, ...extraBlocks],
+    source: { kind: 'bot', role: 'post', senderSessionId: 'bot-chief', senderName: 'Chief', ...source },
+  },
+})
+
+test('displayItems attaches allowed source.summary to session post rows and keeps full text', () => {
+  const rt = postProjector()
+  const summary = '豆包已完成调研并提交切换优化。'
+  const body = `${summary}\n\n## 实测数据\n\n- 连续切换群聊耗时从 120ms 降到 40ms\n- 改动位于 src/client/sidebar.js`
+  const teamSummary = '已同步给 @豆包 继续跟进。'
+  const teamBody = `${teamSummary}\n\n剩余两项回归已交给 @豆包 复核。`
+  const plainBody = '普通未分层回复，全文原样展示。'
+  const items = rt.displayItems('room-s1', [
+    postEvent(1, { exchangeId: 'ex-1', summary }, body),
+    postEvent(2, { exchangeId: 'ex-2', summary: teamSummary, senderName: 'Chief' }, teamBody),
+    postEvent(3, { exchangeId: 'ex-3' }, plainBody),
+  ])
+  const posts = items.filter(item => item.kind === 'post')
+  assert.equal(posts.length, 3)
+  assert.equal(posts[0].summary, summary)
+  assert.equal(posts[0].text, body)
+  assert.equal(posts[0].messageId, 'post:ex-1')
+  assert.equal(posts[0].botId, 'bot-chief')
+  assert.equal(posts[1].summary, teamSummary, 'mentioning another Bot does not block folding')
+  assert.equal(posts[1].text, teamBody)
+  assert.equal('summary' in posts[2], false, 'plain posts keep their exact shape without summary')
+  assert.equal(posts[2].text, plainBody)
+})
+
+test('displayItems gates source.summary so user, blocker, question, and file posts stay expanded', () => {
+  const rt = postProjector()
+  const rejected = [
+    { name: 'addressed to user', summary: '结果已整理如下。', body: '结果已整理如下。\n\n@用户 这是你要的完整报告。' },
+    { name: 'addressed to all', summary: '同步一个通知。', body: '同步一个通知。\n\n@all 请注意查收。' },
+    { name: 'blocker summary', summary: '部署失败：端口被占用', body: '部署失败：端口被占用\n\n端口 8080 仍被其它进程持有。' },
+    { name: 'blocker in detail', summary: '本次构建结果汇报。', body: '本次构建结果汇报。\n\n报错：依赖下载超时，构建未能完成。' },
+    { name: 'question to user', summary: '有两个方向可选。', body: '有两个方向可选。\n\n请问你想选方案 A 还是方案 B？' },
+    { name: 'user action required', summary: '配置已生成。', body: '配置已生成。\n\n需要你确认后才会生效。' },
+    { name: 'blank summary', summary: '   ', body: '正文内容保持完整显示。' },
+  ]
+  const events = rejected.map((entry, index) => postEvent(index + 1, { exchangeId: `rej-${index}`, summary: entry.summary }, entry.body))
+  events.push(postEvent(100, { exchangeId: 'file-long', summary: '长文已生成。', length: 9000 }, '长文开头摘要。\n\n完整内容写在附件里。', [{ type: 'file', attachment: { attachmentId: 'att-1', name: 'post.md' } }]))
+  events.push(postEvent(101, { exchangeId: 'file-presented', summary: '报告已导出。', presented: [{ path: 'report.md' }] }, '报告已导出。\n\n详情见附件。'))
+  const posts = rt.displayItems('room-s1', events).filter(item => item.kind === 'post')
+  assert.equal(posts.length, rejected.length + 2)
+  rejected.forEach((entry, index) => {
+    assert.equal('summary' in posts[index], false, `${entry.name} must not fold to a summary`)
+    assert.equal(posts[index].text, entry.body, `${entry.name} keeps full text`)
+  })
+  assert.ok(posts[rejected.length].file, 'long-post file attachment is preserved')
+  assert.equal('summary' in posts[rejected.length], false, 'long-post file delivery is not summary-folded')
+  assert.equal('summary' in posts[rejected.length + 1], false, 'presented files keep the post expanded')
+  assert.deepEqual(posts[rejected.length + 1].presented, [{ path: 'report.md' }])
+})
+
+test('displayItems aligns stacked group_relay summaries with texts', () => {
+  const rt = postProjector()
+  rt.groupRows = () => [
+    { botId: 'b1', name: 'Chief', text: FULL_TEXT, summary: SHORT_SUMMARY, roomSeq: 11, time: 5 },
+    { botId: 'b1', name: 'Chief', text: '进度更新：正在补跑回归测试。', roomSeq: 12, time: 6 },
+    { botId: 'b2', name: 'Writer', text: '未分层普通回复全文。', roomSeq: 13, time: 7 },
+  ]
+  const items = rt.displayItems('room-s1', [
+    { seq: 1, type: 'tool/call', time: 1, data: { name: 'group_relay', callId: 'c1' } },
+    { seq: 2, type: 'tool/result', time: 2, data: { message: { toolCallId: 'c1', content: [{ type: 'text', text: '{"from":1,"to":13}' }] } } },
+  ])
+  const posts = items.filter(item => item.kind === 'post')
+  assert.equal(posts.length, 2)
+  assert.deepEqual(posts[0].texts, [FULL_TEXT, '进度更新：正在补跑回归测试。'])
+  assert.ok(Array.isArray(posts[0].summaries))
+  assert.equal(posts[0].summaries.length, posts[0].texts.length)
+  assert.deepEqual(posts[0].summaries, [SHORT_SUMMARY, undefined])
+  assert.equal('summaries' in posts[1], false, 'a stack without any summary omits summaries')
+  assert.equal('summary' in posts[1], false)
+  assert.deepEqual(posts[1].texts, ['未分层普通回复全文。'])
 })
