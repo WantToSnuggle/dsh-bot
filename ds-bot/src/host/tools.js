@@ -472,7 +472,7 @@ export function install(rt) {
     const posted = await rt.postToRoom(room, sender, layeredGoal || alreadyCalls ? message : `${call} ${message}`, {
       progress: true,
       explicitDelegate: true,
-      ...(layeredGoal ? { layerLead: call } : {}),
+      layerLead: call,
       ...(worked ? { worked: true } : {}),
       ...(callerExchangeId ? { callerExchangeId } : {}),
       ...(callerId ? { callerId } : {}),
@@ -1017,10 +1017,10 @@ export function install(rt) {
 
   rt.teamTools.push(defineTool({
     name: 'delegate_work',
-    description: 'Delegate a concrete task or specific question to another Bot on the team. By default, the final reply returns to the caller and closes the tracked work. Do not delegate back to a Bot already waiting on your work. In a group chat, set the "to" parameter to the exact name of one group member. Mentions in your group replies are for display only. In your own chat, use note_bot for silent updates, or cancel_work to stop open work. Never delegate thanks, acknowledgements, wrap-ups, or "收工/待命". In a group chat the goal itself is also shown to the user: keep it short or write it with <summary>/<detail> layering as described for goal.',
+    description: 'Delegate a concrete task or specific question to another Bot on the team. By default, the final reply returns to the caller and closes the tracked work. Do not delegate back to a Bot already waiting on your work. In a group chat, set the "to" parameter to the exact name of one group member. Mentions in your group replies are for display only. In your own chat, use note_bot for silent updates, or cancel_work to stop open work. Never delegate thanks, acknowledgements, wrap-ups, or "收工/待命". In a group chat the goal itself is also shown to the user: write long goals with <summary>/<detail> layering as described for goal, or keep them short; untagged long goals are auto-folded by the host from their opening lines.',
     parameters: {
       to: { type: 'string', required: true, description: 'Exact Bot name from list_bots' },
-      goal: { type: 'string', required: true, description: 'Self-contained task to execute or specific question to answer; the other Bot cannot see this conversation. In a group chat this goal is posted directly to the group for the user to read: keep short goals plain, and for a long goal start the goal itself with <summary>...</summary> (1-3 conclusion-first lines) followed by <detail>...</detail> (complete self-contained task detail, tags on their own lines). The @target mention is added to both summary and full text automatically, so start with <summary> rather than @Name. Like other group layering, do not use tags for brief acknowledgements/progress notes, or when asking the user, needing approval, reporting a blocker/failure, attaching files, or @mentioning the user; mentioning other group Bots inside detail does not prevent layering.' },
+      goal: { type: 'string', required: true, description: 'Self-contained task to execute or specific question to answer; the other Bot cannot see this conversation. In a group chat this goal is posted directly to the group for the user to read: keep short goals plain, and for a long goal start the goal itself with <summary>...</summary> (1-3 conclusion-first lines, naming who it is for first) followed by <detail>...</detail> (complete self-contained task detail, tags on their own lines). The @target mention is added to both summary and full text automatically, so start with <summary> rather than @Name. Mandatory host fallback: any untagged long goal (over 800 characters or 10 non-empty lines) is folded by the host to its opening lines (up to 3 lines / 240 characters) with @target kept in summary, so put the real conclusion first rather than relying on the fallback; explicit <summary>/<detail> always takes priority. Unchanged exceptions stay full text: @user/@all mentions, questions to the user, approvals, blockers/failures, file attachments, keepFull, and short goals; mentioning other group Bots inside detail does not prevent layering.' },
       follow_up_to: { type: 'string', description: 'For a distinct task prompted by a completed result, cite the reference in this turn (e.g. W7 in chat, G12 in a group). Acknowledgements are not follow-ups.' },
       deliver_to: {
         type: 'string',

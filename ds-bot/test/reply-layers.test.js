@@ -12,7 +12,7 @@ import ReactDOM from 'react-dom'
 import { createRoot } from 'react-dom/client'
 import { build } from 'esbuild'
 import { createRuntime } from '../index.js'
-import { addressedToUser, layerBotReply, needsUserAttention, splitLayeredReply, summaryAllowed } from '../src/shared/reply-layers.js'
+import { FALLBACK_SUMMARY_MAX_CHARS, FALLBACK_SUMMARY_MAX_LINES, FALLBACK_SUMMARY_MIN_CHARS, FALLBACK_SUMMARY_MIN_LINES, addressedToUser, fallbackReplySummary, layerBotReply, needsUserAttention, splitLayeredReply, summaryAllowed } from '../src/shared/reply-layers.js'
 import { stackReplies } from '../src/shared/group-replies.js'
 import { highlightMessage } from '../src/client/message-jump.js'
 import { fakeContext } from './fake-ctx.js'
@@ -261,6 +261,69 @@ test('summaryAllowed keeps unresolved failures live and negated user actions con
   assert.equal(needsUserAttention('部署失败：端口 3000 被占用'), true)
   assert.equal(needsUserAttention('Tests: 2 failed'), true)
   assert.equal(needsUserAttention('Uncaught exception in main'), true)
+})
+
+const hasLoneSurrogate = (s) => {
+  for (let i = 0; i < s.length; i += 1) {
+    const code = s.charCodeAt(i)
+    if (code >= 0xD800 && code <= 0xDBFF) {
+      const next = s.charCodeAt(i + 1)
+      if (!(next >= 0xDC00 && next <= 0xDFFF)) return true
+      i += 1
+    } else if (code >= 0xDC00 && code <= 0xDFFF) return true
+  }
+  return false
+}
+
+test('fallbackReplySummary pins thresholds and extracts safe verbatim opening lines', () => {
+  assert.equal(FALLBACK_SUMMARY_MIN_CHARS, 800)
+  assert.equal(FALLBACK_SUMMARY_MIN_LINES, 10)
+  assert.equal(FALLBACK_SUMMARY_MAX_CHARS, 240)
+  assert.equal(FALLBACK_SUMMARY_MAX_LINES, 3)
+
+  const phrase = '核对完成，数据正常，耗时 2 秒。'
+  const s800 = phrase.repeat(100).slice(0, 800)
+  const s801 = phrase.repeat(100).slice(0, 801)
+  assert.equal(Array.from(s800).length, 800)
+  assert.equal(fallbackReplySummary(s800), undefined)
+  const longSummary = fallbackReplySummary(s801)
+  assert.equal(typeof longSummary, 'string')
+  assert.ok(longSummary.length <= FALLBACK_SUMMARY_MAX_CHARS)
+  assert.ok(s801.startsWith(longSummary), 'summary is verbatim prefix of the original text')
+  assert.equal(summaryAllowed({ summary: longSummary, text: s801 }), true)
+
+  // Line-count threshold: 10 non-empty lines stay full, 11 non-empty lines fold.
+  assert.equal(fallbackReplySummary(Array(10).fill('本项核对完成，结果正常。').join('\n')), undefined)
+  const tenLinesPlusLongFirst = Array.from({ length: 11 }, (_, i) => `第 ${i + 1} 项核对已完成。`).join('\n\n')
+  const linesSummary = fallbackReplySummary(tenLinesPlusLongFirst)
+  assert.equal(typeof linesSummary, 'string')
+  assert.ok(linesSummary.split('\n').length <= FALLBACK_SUMMARY_MAX_LINES)
+
+  // Leading @target survives and lead backfills when @target only appeared later.
+  const withAt = fallbackReplySummary(`@Writer 结论：全部核对通过。\n\n${s800}${phrase}`)
+  assert.ok(withAt.startsWith('@Writer '))
+  const withLead = fallbackReplySummary(`${s800}${phrase}`, { lead: '@Writer' })
+  assert.ok(withLead.startsWith('@Writer '))
+  const noDuplicate = fallbackReplySummary(`${s800}${phrase} @Writer 收。`, { lead: '@Writer' })
+  assert.ok(noDuplicate.includes('@Writer'))
+
+  // Code fences never produce an unclosed fence summary.
+  const startsFence = `\`\`\`js\n${'const a = 1\n'.repeat(80)}\n\`\`\`\n正文说明`
+  assert.equal(fallbackReplySummary(startsFence), undefined)
+  const proseThenFence = fallbackReplySummary(`第一行结论正常。\n\`\`\`js\n${'const a = 1\n'.repeat(80)}\n\`\`\``)
+  assert.equal(proseThenFence, '第一行结论正常。')
+  assert.ok(!proseThenFence.includes('```'))
+
+  // Surrogate pairs and inline code are never cut in half; partial @mentions are dropped cleanly.
+  const emojiHeavy = `${'结论🚀正常🎯，'.repeat(160)}后续补充说明`
+  const emojiSummary = fallbackReplySummary(emojiHeavy)
+  assert.ok(emojiSummary)
+  assert.equal(hasLoneSurrogate(emojiSummary), false)
+  assert.ok(Array.from(emojiSummary).length <= FALLBACK_SUMMARY_MAX_CHARS)
+  const mentionCut = `开头结论正常。${'x'.repeat(220)} @${'Writer'.repeat(40)} 后面的长说明 ${'补充内容正常。'.repeat(50)}`
+  const mentionSummary = fallbackReplySummary(mentionCut)
+  assert.ok(mentionSummary)
+  assert.ok(!mentionSummary.includes('@'), 'cut backs off before partial mention so no half @token remains')
 })
 
 test('stackReplies lines up summaries with texts and leaves older rows without one', () => {
@@ -521,6 +584,101 @@ test('postToRoom honors layerLead for delegated goals while keeping keepFull and
   assert.match(goalDescription, /@target mention is added to both summary and full text automatically/)
 })
 
+test('host auto-layers untagged long Bot replies at ledger write while keeping text verbatim and exceptions full', async (t) => {
+  const host = await startHost(t)
+  const { rt } = host
+  rt.ledger.open('group-r1')
+  rt.ledger.append('group-r1', { event: 'anchor', id: 'anchor-1', from: 'r1', time: Date.now() })
+  const room = rt.roomOf('r1')
+  const sender = rt.botOf('d')
+  const phrase = '核对完成，数据正常，耗时 2 秒。'
+  const longSafe = phrase.repeat(90) // ~1620 chars, single logical paragraph line
+  const visible = (text, extra = {}) => rt.postToRoom(room, sender, text, { route: { kind: 'visible' }, externalPost: true, ...extra })
+  const rowFor = async (text, extra = {}) => {
+    const receipt = await visible(text, extra)
+    const [row] = rt.groupRows('r1', receipt.seq, receipt.seq)
+    assert.ok(row)
+    return { record: rt.ledger.records('group-r1').find(item => item.seq === receipt.seq), row }
+  }
+
+  // Untagged long final reply: auto summary + byte-identical full text.
+  const long = await rowFor(longSafe)
+  assert.equal(long.record.text, longSafe)
+  assert.equal(long.row.text, longSafe)
+  assert.equal(typeof long.row.summary, 'string')
+  assert.ok(long.row.summary.length <= FALLBACK_SUMMARY_MAX_CHARS)
+  assert.ok(longSafe.startsWith(long.row.summary))
+  assert.equal(long.record.summary, long.row.summary)
+
+  // Untagged >10 non-empty lines (under 800 chars) also auto-layers.
+  const manyLines = Array.from({ length: 12 }, (_, i) => `第 ${i + 1} 项核对正常。`).join('\n')
+  const ml = await rowFor(manyLines)
+  assert.equal(ml.row.text, manyLines)
+  assert.equal(typeof ml.row.summary, 'string')
+
+  // Short replies (<=800 chars and <=10 lines) and exact boundary stay full.
+  const short = await rowFor('核对完成，全部正常。')
+  assert.equal(short.row.summary, undefined)
+  assert.equal('summary' in short.record, false)
+  const exact800 = await rowFor(phrase.repeat(100).slice(0, 800))
+  assert.equal(exact800.row.summary, undefined)
+  const tenLines = await rowFor(Array(10).fill('本项核对完成。').join('\n'))
+  assert.equal(tenLines.row.summary, undefined)
+
+  // keepFull and progress lines never auto-fold even when long.
+  const kept = await rowFor(longSafe, { keepFull: true })
+  assert.equal(kept.row.summary, undefined)
+  assert.equal(kept.row.text, longSafe)
+  const prog = await rowFor(longSafe, { progress: true })
+  assert.equal(prog.row.summary, undefined)
+  assert.equal(prog.row.text, longSafe)
+
+  // Existing summaryAllowed exceptions never get hidden by the fallback.
+  for (const text of [
+    `${phrase} @用户 请留意。${phrase.repeat(90)}`,
+    `${phrase} @all 请注意。${phrase.repeat(90)}`,
+    `前置说明已整理。构建失败需要回滚。${phrase.repeat(90)}`,
+    `整理了两个方案。\n请问您选方案 A 还是方案 B？\n${phrase.repeat(90)}`,
+  ]) {
+    const r = await rowFor(text)
+    assert.equal(r.row.summary, undefined, `exception text stays full: ${text.slice(0, 24)}`)
+    assert.equal(r.row.text, text)
+    assert.equal('summary' in r.record, false)
+  }
+
+  // File deliveries never auto-fold (files passed in postToRoom's files argument).
+  const fileList = [{ name: 'report.txt', bytes: 120, path: 'report.txt' }]
+  const filePost = await rt.postToRoom(room, sender, longSafe, { route: { kind: 'visible' }, externalPost: true }, fileList)
+  const fileRow = rt.groupRows('r1', filePost.seq, filePost.seq)[0]
+  assert.equal(fileRow.summary, undefined)
+  assert.ok(fileRow.text.startsWith(longSafe) && fileRow.text.includes('[File "report.txt"'))
+
+  // Explicit tags always take priority over the fallback.
+  const explicitSummary = '显式结论摘要：12.5% 已核对。'
+  const explicitDetail = phrase.repeat(90)
+  const explicit = await rowFor(`<summary>${explicitSummary}</summary>\n<detail>${explicitDetail}</detail>`)
+  assert.equal(explicit.row.summary, explicitSummary)
+  assert.equal(explicit.row.text, `${explicitSummary}\n\n${explicitDetail}`)
+
+  // Untagged long delegate_work goal (callInGroup extra shape): summary keeps @Writer at start, offsets align.
+  const delegateText = `@Writer ${phrase.repeat(90)}`
+  const del = await rowFor(delegateText, { layerLead: '@Writer', progress: true, explicitDelegate: true })
+  assert.equal(del.row.text, delegateText)
+  assert.equal(typeof del.row.summary, 'string')
+  assert.ok(del.row.summary.startsWith('@Writer '))
+  assert.ok(del.row.summary.length <= FALLBACK_SUMMARY_MAX_CHARS)
+  assert.ok(del.row.mentionRefs.some(ref => ref.start === 0 && ref.end === 7 && del.row.text.slice(ref.start, ref.end) === '@Writer'))
+  for (const ref of del.record.mentionRefs) {
+    assert.equal(del.record.text.slice(ref.start, ref.end), '@Writer')
+  }
+
+  // Historical rows already in the ledger without summary are never backfilled on read.
+  rt.ledger.append('group-r1', { seq: room.seq + 1, time: Date.now(), botId: 'b', who: 'Writer', text: `旧行 ${longSafe}` })
+  const legacyRows = rt.groupRows('r1', 1).filter(row => typeof row.text === 'string' && row.text.startsWith('旧行 '))
+  assert.equal(legacyRows.length, 1)
+  assert.equal(legacyRows[0].summary, undefined)
+})
+
 test('host member turn streams full interim text, collapses the final reply, and teaches the convention in the prompt', async (t) => {
   const host = await startHost(t)
   const { rt } = host
@@ -539,6 +697,8 @@ test('host member turn streams full interim text, collapses the final reply, and
   assert.ok(waiter, 'Writer turn registered its room waiter')
   // Interim narration (streaming) is published verbatim and never collapsed.
   waiter.say('<summary>正在跑测试</summary>\n<detail>Streaming interim body 17/42</detail>')
+  const longInterim = `正在核对第 1 批数据，进度正常。${'核对完成，数据正常，耗时 2 秒。'.repeat(60)}`
+  waiter.say(longInterim)
   host.finish('gb', '<summary>3 项测试通过，耗时 2.1 秒。</summary>\n<detail>npm test 输出：3 passed，0 failed。</detail>')
   await round
   const rows = rt.groupRows('r1', 1)
@@ -546,6 +706,11 @@ test('host member turn streams full interim text, collapses the final reply, and
   assert.ok(interim, 'interim line reached the room')
   assert.equal(interim.summary, undefined, 'streaming interim text stays full')
   assert.equal(interim.text, '正在跑测试\n\nStreaming interim body 17/42')
+  const longInterimRow = rows.find(row => row.text === longInterim)
+  assert.ok(longInterimRow, 'long untagged interim line reached the room')
+  assert.equal(longInterimRow.summary, undefined, 'long streaming interim text never auto-folds')
+  // And the prompt teaches the host fallback rule so Bots still prefer explicit tags.
+  assert.match(prompt, /Host enforcement|host enforcement|auto-folds/i)
   const final = rows.find(row => row.text?.includes('npm test 输出：3 passed，0 failed。'))
   assert.ok(final, 'final reply reached the room')
   assert.equal(final.summary, '3 项测试通过，耗时 2.1 秒。')

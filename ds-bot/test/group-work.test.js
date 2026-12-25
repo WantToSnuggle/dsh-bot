@@ -437,6 +437,23 @@ test('delegate_work layered goals keep @target in summary, clean full text, and 
       summary: undefined,
       text: `@Writer 核对已启动。\n\n部署失败：端口被占用；${D}`,
     },
+    {
+      name: 'untagged long delegate_work goal auto-folds with @Writer kept at summary start',
+      goal: `请核对季度报告底稿：${'核对完成，数据正常，耗时 2 秒。'.repeat(70)}`,
+      marker: '核对完成，数据正常，耗时 2 秒。',
+      autoFold: true,
+      expectedText: `@Writer 请核对季度报告底稿：${'核对完成，数据正常，耗时 2 秒。'.repeat(70)}`,
+      expectedSummaryPrefix: '@Writer ',
+    },
+    {
+      name: 'alreadyCalls untagged long goal mentioning @Writer later still puts @Writer in auto summary',
+      goal: `请核对季度报告底稿（抄送 @Writer 知悉）：${'核对完成，数据正常，耗时 2 秒。'.repeat(70)}`,
+      marker: '（抄送 @Writer 知悉）',
+      autoFold: true,
+      expectedText: `请核对季度报告底稿（抄送 @Writer 知悉）：${'核对完成，数据正常，耗时 2 秒。'.repeat(70)}`,
+      expectedSummaryPrefix: '@Writer ',
+      containsOnly: true,
+    },
   ]
 
   for (const [index, sc] of scenarios.entries()) {
@@ -449,7 +466,8 @@ test('delegate_work layered goals keep @target in summary, clean full text, and 
     host.finish('ga', '[PASS]')
     await until(() => host.agentOf('gb').calls.length === 1)
     const delivered = host.begin('gb')
-    assert.ok(text(delivered).includes(sc.text), `${sc.name}: target member receives the full clean text`)
+    const expectedDeliveredText = sc.autoFold ? sc.expectedText : sc.text
+    assert.ok(text(delivered).includes(expectedDeliveredText), `${sc.name}: target member receives the full clean text`)
     host.finish('gb', '@Chief 核对完成，底稿无误。')
     await until(() => host.agentOf('ga').calls.length === 2)
     host.begin('ga')
@@ -459,24 +477,36 @@ test('delegate_work layered goals keep @target in summary, clean full text, and 
     const records = rt.ledger.records('group-r1').filter(item => item.botId === 'a' && typeof item.text === 'string' && item.text.includes(sc.marker))
     assert.equal(records.length, 1, `${sc.name}: exactly one delegation record in ledger`)
     const record = records[0]
-    assert.equal(record.text, sc.text, `${sc.name}: ledger text is tag-free full text`)
-    assert.equal(record.summary, sc.summary, `${sc.name}: ledger summary keeps @Writer`)
+    const expectedText = sc.autoFold ? sc.expectedText : sc.text
+    assert.equal(record.text, expectedText, `${sc.name}: ledger text is tag-free full text`)
     assert.ok(!record.text.includes('<summary>') && !record.text.includes('<detail>'))
     const [row] = rt.groupRows('r1', record.seq, record.seq)
-    assert.equal(row.text, sc.text)
-    assert.equal(row.summary, sc.summary)
+    assert.equal(row.text, expectedText)
     const logged = rt.roomOf('r1').log.find(line => line.seq === record.seq)
-    assert.equal(logged?.text, sc.text, `${sc.name}: room log context keeps full text`)
-    if (sc.summary === undefined) {
-      assert.equal('summary' in record, false)
-      assert.equal('summary' in row, false)
+    assert.equal(logged?.text, expectedText, `${sc.name}: room log context keeps full text`)
+    if (sc.autoFold) {
+      assert.equal(typeof record.summary, 'string', `${sc.name}: untagged long goal gets fallback summary`)
+      assert.equal(record.summary, row.summary)
+      if (sc.containsOnly) assert.ok(record.summary.includes(sc.expectedSummaryPrefix.trim()), `${sc.name}: summary contains @Writer`)
+      else assert.ok(record.summary.startsWith(sc.expectedSummaryPrefix), `${sc.name}: summary starts with @Writer`)
+      assert.ok(Array.from(record.summary).length <= 240)
+      assert.ok(expectedText.startsWith(record.summary) || sc.expectedText.startsWith(record.summary) || record.summary.startsWith('@Writer '))
+    } else {
+      assert.equal(record.summary, sc.summary, `${sc.name}: ledger summary keeps @Writer`)
+      assert.equal(row.summary, sc.summary)
+      if (sc.summary === undefined) {
+        assert.equal('summary' in record, false)
+        assert.equal('summary' in row, false)
+      }
     }
     const refs = record.mentionRefs ?? []
     assert.ok(refs.length >= 1, `${sc.name}: mentionRefs captured`)
     for (const ref of refs) {
       assert.equal(record.text.slice(ref.start, ref.end), '@Writer', `${sc.name}: mentionRefs offsets follow clean text`)
     }
-    assert.ok(refs.some(ref => ref.start === 0), `${sc.name}: summary-start @Writer is mentioned at offset 0`)
+    if (!(sc.autoFold && !expectedText.startsWith('@Writer'))) {
+      assert.ok(refs.some(ref => ref.start === 0), `${sc.name}: summary-start @Writer is mentioned at offset 0`)
+    }
     assert.deepEqual(row.mentionRefs, record.mentionRefs)
   }
 })

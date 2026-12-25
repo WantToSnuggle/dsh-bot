@@ -66,7 +66,7 @@ import { REPLY_ELISION, parseReplies, presentedFiles, relayRange, stripRelayPref
 import { viaIsIm, viaOf } from '../shared/im-platforms.js'
 import { captureMentionRefs, mentionSpans, referenceSpans, speakerOf } from '../shared/mentions.js'
 import { stripToolCallTags } from '../shared/assistant-text.js'
-import { splitLayeredReply, summaryAllowed } from '../shared/reply-layers.js'
+import { fallbackReplySummary, splitLayeredReply, summaryAllowed } from '../shared/reply-layers.js'
 
 const ROOM_LOG_MAX = 60
 const ROOM_FIRST_LOOK = 12
@@ -197,9 +197,9 @@ export const referenceNote = references => (references?.length
   ? `Conversations the user referenced in this round:\n\n${references.map(reference => reference.text).join('\n\n')}`
   : '')
 
-const ROOM_LAYERS = 'Layered replies: when you post a full result or a longer answer for the user, start with <summary>...</summary> holding a 1-3 line, conclusion-first summary (result, key numbers, risks, anything awaiting a decision), then <detail>...</detail> holding the complete answer: process, evidence, commands, file paths, data, caveats. The chat shows only the summary until the user expands it, while other members and history keep the whole detail, so never shorten or omit facts, code, or numbers in the detail. Put the tags on their own lines. Do not use the tags for short acknowledgements or progress notes, or whenever you ask the user something, need a decision or approval, report a blocker or failure, present or attach files, or @mention the user: write those as plain text. Mentioning other group Bots in the detail does not prevent layering. delegate_work goals post to the group where the user reads them too: keep a short goal plain, or write a long goal itself starting directly with <summary>...</summary> (1-3 conclusion-first lines) then <detail>...</detail> (full self-contained task detail); the @target mention is added to summary and full text for you. The same no-tags exceptions apply inside goal (progress notes in your own reply stay plain, and a short goal needs no tags).'
+const ROOM_LAYERS = 'Layered replies: when you post a full result or a longer answer for the user, start with <summary>...</summary> holding a 1-3 line, conclusion-first summary (result, key numbers, risks, anything awaiting a decision), then <detail>...</detail> holding the complete answer: process, evidence, commands, file paths, data, caveats. The chat shows only the summary until the user expands it, while other members and history keep the whole detail, so never shorten or omit facts, code, or numbers in the detail. Put the tags on their own lines. Do not use the tags for short acknowledgements or progress notes, or whenever you ask the user something, need a decision or approval, report a blocker or failure, present or attach files, or @mention the user: write those as plain text. Mentioning other group Bots in the detail does not prevent layering. Long replies MUST use <summary>/<detail> (not only delegate_work goals): host enforcement auto-folds any untagged non-progress Bot reply over 800 characters or 10 non-empty lines to its opening 1-3 lines (at most 240 characters, keeping a leading @target mention). Write your real conclusion in those opening lines because the host cuts mechanically; explicit <summary>/<detail> always takes priority. Auto-folding never hides short replies, interim/progress lines, @user/@all, questions to the user, approvals, blockers/failures, or file deliveries, which all stay full text. delegate_work goals post to the group where the user reads them too: keep a short goal plain, or write a long goal itself starting directly with <summary>...</summary> (1-3 conclusion-first lines) then <detail>...</detail> (full self-contained task detail); the @target mention is added to summary and full text for you, and untagged long goals are auto-folded from their opening lines with @target kept in summary.'
 const ROOM_REPLY = `Reply with your message for the group, no name prefix: in a discussion, one or two short messages. When you are asked to do something, call your first tool in the same step as your opening note — if you stop without a tool call, your turn ends and no work runs. The group does not wait for you and sees what you write while you work: say what you will do, write again only when something matters, and end with the result, never a promise to do it later. Reply [PASS] to stay silent when you have nothing new to add or the message is for someone else. ${ROOM_LAYERS}`
-const ROOM_REPLY_COMPACT = 'Reply for the group (no name prefix; [PASS] to stay silent). Full results: <summary>...</summary> (1-3 conclusion-first lines shown first) then <detail>...</detail> (complete content, never shortened); short, user-action, file, or @user replies stay plain text. Mentioning other group Bots in the detail does not prevent layering. Long delegate_work goals also show to the user: start goal with <summary>...</summary> then <detail>...</detail> (or keep goal short); @target is added to summary for you.'
+const ROOM_REPLY_COMPACT = 'Reply for the group (no name prefix; [PASS] to stay silent). Full results: <summary>...</summary> (1-3 conclusion-first lines shown first) then <detail>...</detail> (complete content, never shortened); short, user-action, file, or @user replies stay plain text. Mentioning other group Bots in the detail does not prevent layering. Untagged replies over 800 chars or 10 lines are host-folded to opening lines (<=3 lines, <=240 chars, leading @target kept); lead with the conclusion. Never auto-folded: @user/@all, user questions, approvals, blockers/errors, files, progress/interim, or short replies. Long delegate_work goals: start goal with <summary>...</summary> then <detail>...</detail> (or keep short); untagged long goals auto-fold from opening lines with @target kept.'
 const ROOM_CALLS = 'Use delegate_work to assign tasks to group members; their results return to you automatically once finished. Plain "@Name" in your message text is display-only and never wakes or delegates to other members.'
 
 const slotLabel = (slot, self) => {
@@ -805,6 +805,7 @@ export function install(rt) {
     let layered = false
     if (line.kind === undefined && line.botId !== undefined && typeof line.text === 'string') {
       const keepFull = options?.keepFull === true
+      const autoLayer = !keepFull && options?.progress !== true
       let candidate = keepFull ? undefined : line.summary
       if (candidate === undefined) {
         const split = splitLayeredReply(line.text)
@@ -812,6 +813,9 @@ export function install(rt) {
           if (!keepFull) candidate = split.summary
           line = { ...line, text: split.text }
           layered = true
+        } else if (autoLayer) {
+          // Fallback layering derives summary from the opening lines only; line.text stays verbatim.
+          candidate = fallbackReplySummary(line.text, { lead: typeof options?.layerLead === 'string' ? options.layerLead : '' })
         }
       }
       let allowed = false
@@ -6609,7 +6613,7 @@ export function install(rt) {
       if (consumedAnswer) handle.ackInboxSeq(work.workId, answer.seq)
       if (asking || (answer !== undefined && !consumedAnswer)) {
         const progress = stripOwnName(member.name, stripReasoning(String(deliveryStatus?.assistantText ?? '').trim()))
-        if (progress && !isPass(progress)) say(room, { who: member.name, botId: member.id, text: progress, route: roomVisible() })
+        if (progress && !isPass(progress)) say(room, { who: member.name, botId: member.id, text: progress, route: roomVisible() }, undefined, { progress: true })
         if (asking) handle.parkWaiting(work.workId)
         else {
           wokenThisPass?.add(work.workId)
@@ -6638,7 +6642,7 @@ export function install(rt) {
     if (deliveryStatus?.status === 'completed' && unreadResults.length > 0) {
       const recoveredText = stripOwnName(member.name, stripReasoning(String(deliveryStatus.assistantText ?? '').trim()))
       if (recoveredText && !isPass(recoveredText)) {
-        say(room, { who: member.name, botId: member.id, text: recoveredText, route: roomVisible() })
+        say(room, { who: member.name, botId: member.id, text: recoveredText, route: roomVisible() }, undefined, { progress: true })
       }
       wokenThisPass?.add(work.workId)
       await resumeParentWithUnreadResults(room, member, work, { unreadResults })
@@ -6792,7 +6796,7 @@ export function install(rt) {
           // Adopted member delegated nested child work or opened a wait during this turn:
           // record any visible progress text, park the work in `waiting`, and NEVER settle `done` early.
           if (recoveredText && !isPass(recoveredText)) {
-            say(room, { who: member.name, botId: member.id, text: recoveredText, route: roomVisible() })
+            say(room, { who: member.name, botId: member.id, text: recoveredText, route: roomVisible() }, undefined, { progress: true })
           }
           handle.parkWaiting?.(work.workId)
           return
@@ -6802,7 +6806,7 @@ export function install(rt) {
           // Fast child(ren) already settled while this adopted turn was still running:
           // record visible progress and wake this parent for its synthesis turn instead of settling `done`!
           if (recoveredText && !isPass(recoveredText)) {
-            say(room, { who: member.name, botId: member.id, text: recoveredText, route: roomVisible() })
+            say(room, { who: member.name, botId: member.id, text: recoveredText, route: roomVisible() }, undefined, { progress: true })
           }
           void resumeParentWithUnreadResults(room, member, work, { unreadResults })
             .catch(err => rt.warn?.('ds-bot: resuming adopted room work %s with fast child results failed: %s', work.workId, err))
@@ -9160,7 +9164,7 @@ export function install(rt) {
           loggedSeq = say(room, { who: sender.name, botId: sender.id, kind: post.done ? 'done' : post.stopped ? 'stopped' : post.again ? 'cut' : 'resumed', text: '', ...(post.changes === undefined ? {} : { changes: post.changes }) })?.seq
         } else {
           const presented = presentedFiles(post.presented)
-          loggedSeq = say(room, { who: sender.name, botId: sender.id, text, exchangeId: post.exchangeId, ...(post.summary === undefined ? {} : { summary: post.summary }), ...(post.route ? { route: post.route } : {}), ...(post.files === undefined ? {} : { files: post.files }), ...(post.externalPost === true && post.fullText !== undefined ? { overflow: true } : {}), ...(presented.length > 0 ? { presented } : {}), ...(post.claims === undefined ? {} : { claims: post.claims }), ...(post.changes === undefined ? {} : { changes: post.changes }), ...(post.duration === undefined ? {} : { duration: post.duration }), session: true, ...(post.late !== true && post.progress !== true ? { openingPost: true } : {}) }, undefined, { externalPost: post.externalPost === true })?.seq
+          loggedSeq = say(room, { who: sender.name, botId: sender.id, text, exchangeId: post.exchangeId, ...(post.summary === undefined ? {} : { summary: post.summary }), ...(post.route ? { route: post.route } : {}), ...(post.files === undefined ? {} : { files: post.files }), ...(post.externalPost === true && post.fullText !== undefined ? { overflow: true } : {}), ...(presented.length > 0 ? { presented } : {}), ...(post.claims === undefined ? {} : { claims: post.claims }), ...(post.changes === undefined ? {} : { changes: post.changes }), ...(post.duration === undefined ? {} : { duration: post.duration }), session: true, ...(post.late !== true && post.progress !== true ? { openingPost: true } : {}) }, undefined, { externalPost: post.externalPost === true, progress: post.progress === true && post.explicitDelegate !== true })?.seq
         }
         const postWithSeq = typeof loggedSeq === 'number' ? { ...post, logged: loggedSeq } : post
         if (namedExternalPost(postWithSeq) && Number.isInteger(loggedSeq)) {
@@ -9542,7 +9546,7 @@ export function install(rt) {
         ...(post.duration === undefined ? {} : { duration: post.duration }),
         ...(post.goal === 'draft' ? {} : { session: true }),
         ...(post.botId !== undefined && post.late !== true && post.progress !== true ? { openingPost: true } : {}),
-      }, post.references, { externalPost: post.externalPost === true })
+      }, post.references, { externalPost: post.externalPost === true, progress: post.progress === true && post.explicitDelegate !== true })
       post._afterSeq = room.seq + 1
     }
     const escapeRegExp = str => str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
@@ -10556,8 +10560,13 @@ export function install(rt) {
     const lead = typeof extra.layerLead === 'string' ? extra.layerLead : ''
     const split = splitLayeredReply(text, lead === '' ? undefined : { lead })
     if (split !== null) text = split.text
-    const summary = extra.keepFull === true || split === null ? undefined : split.summary
     text = rt.redactGroupVault?.(rt.sessionOfRoom(room), text, { storage: true }) ?? text
+    const autoProgress = extra.progress === true && extra.explicitDelegate !== true
+    let summary = extra.keepFull === true || split === null ? undefined : split.summary
+    if (summary === undefined && split === null && extra.keepFull !== true && !autoProgress) {
+      summary = fallbackReplySummary(text, { lead })
+    }
+    const lineOptions = { keepFull: extra.keepFull === true, progress: autoProgress, layerLead: lead }
     const { imOrigin, callerOrigin, called, externalInviteReply, keepFull: _keepFull, layerLead: _layerLead, ...postExtra } = extra
     const stopGen = roomStopGen.get(room.id) ?? 0
     const presented = presentedFiles(postExtra.presented)
@@ -10604,7 +10613,7 @@ export function install(rt) {
           // The round must not go on as if the book had the line: draw only once it landed.
           // `record.seq` is the number this line took; it is the seq the caller reports, and it
           // is known even when the write later fails (which throws and reports nothing).
-          const record = appendLine(room, { who: sender.name, botId: sender.id, text: line, ...(summary === undefined ? {} : { summary }), route: postExtra.route, ...(files.length > 0 ? { files } : {}), ...(postExtra.externalPost === true && Number.isInteger(postExtra.length) ? { overflow: true } : {}), ...(presented.length > 0 ? { presented } : {}), ...(postExtra.claims === undefined ? {} : { claims: postExtra.claims }), ...(postExtra.changes === undefined ? {} : { changes: postExtra.changes }), ...(postExtra.duration === undefined ? {} : { duration: postExtra.duration }), ...(postExtra.late !== true && postExtra.progress !== true ? { openingPost: true } : {}) }, undefined, { externalPost: postExtra.externalPost === true, called })
+          const record = appendLine(room, { who: sender.name, botId: sender.id, text: line, ...(summary === undefined ? {} : { summary }), route: postExtra.route, ...(files.length > 0 ? { files } : {}), ...(postExtra.externalPost === true && Number.isInteger(postExtra.length) ? { overflow: true } : {}), ...(presented.length > 0 ? { presented } : {}), ...(postExtra.claims === undefined ? {} : { claims: postExtra.claims }), ...(postExtra.changes === undefined ? {} : { changes: postExtra.changes }), ...(postExtra.duration === undefined ? {} : { duration: postExtra.duration }), ...(postExtra.late !== true && postExtra.progress !== true ? { openingPost: true } : {}) }, undefined, { ...lineOptions, externalPost: postExtra.externalPost === true, called })
           const write = lineWrites.get(lineWriteKey(room, record.seq)) ?? rt.ledger.written?.(bookOf(room.id))
           try {
             await write
@@ -10735,7 +10744,7 @@ export function install(rt) {
         ...(presented.length > 0 ? { presented } : {}),
         ...(postExtra.claims === undefined ? {} : { claims: postExtra.claims }),
         ...(postExtra.changes === undefined ? {} : { changes: postExtra.changes }),
-      }, undefined, { externalPost: postExtra.externalPost === true, called })
+      }, undefined, { ...lineOptions, externalPost: postExtra.externalPost === true, called })
       try {
         // `written` is part of the ledger contract; only a partial test facade can lack it.
         await rt.ledger.written?.(bookOf(room.id))
@@ -10808,7 +10817,7 @@ export function install(rt) {
           ...(postExtra.claims === undefined ? {} : { claims: postExtra.claims }),
           ...(postExtra.changes === undefined ? {} : { changes: postExtra.changes }),
           ...(postExtra.duration === undefined ? {} : { duration: postExtra.duration }),
-        }, undefined, { called })
+        }, undefined, { ...lineOptions, called })
         try {
           await lineWrites.get(lineWriteKey(room, record.seq))
         } catch (error) {
@@ -10979,7 +10988,7 @@ export function install(rt) {
             ...(hasFiles ? { presented: files } : {}),
             ...(claims === undefined ? {} : { claims }),
             ...(changes === undefined ? {} : { changes }),
-          }, undefined, { called: explicitCalls })
+          }, undefined, { called: explicitCalls, progress: true })
           try {
             await rt.ledger.written?.(bookOf(room.id))
           } catch (error) {

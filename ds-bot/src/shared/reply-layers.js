@@ -188,6 +188,78 @@ export function summaryAllowed({ summary, text, hasFiles = false, mentions = fal
   return true
 }
 
+export const FALLBACK_SUMMARY_MIN_CHARS = 800
+export const FALLBACK_SUMMARY_MIN_LINES = 10
+export const FALLBACK_SUMMARY_MAX_CHARS = 240
+export const FALLBACK_SUMMARY_MAX_LINES = 3
+
+const mentionIn = (text, lead) => new RegExp(`(^|[^\\p{L}\\p{N}_])${escapeRegExp(lead)}(?![\\p{L}\\p{N}_])`, 'u').test(text)
+const splitsSurrogate = (s, pos) => {
+  const a = s.charCodeAt(pos - 1)
+  const b = s.charCodeAt(pos)
+  return a >= 0xD800 && a <= 0xDBFF && b >= 0xDC00 && b <= 0xDFFF
+}
+
+// Host fallback summary for an untagged long group reply. The candidate is verbatim opening
+// text (1-3 non-empty lines, at most 240 code points), never rewriting the full text; callers
+// still gate it through `summaryAllowed` and keep exceptions expanded.
+export function fallbackReplySummary(raw, { lead = '' } = {}) {
+  if (typeof raw !== 'string' || raw === '') return undefined
+  const normalized = raw.replace(/\r\n?/g, '\n').trim()
+  const lines = normalized.split('\n')
+  const nonEmptyLines = lines.filter(line => line.trim() !== '').length
+  if (normalized.length <= FALLBACK_SUMMARY_MIN_CHARS && nonEmptyLines <= FALLBACK_SUMMARY_MIN_LINES) return undefined
+  const picked = []
+  for (const line of lines) {
+    if (line.trim() === '') continue
+    // Never pull an opening code fence into a summary where it would sit unclosed.
+    if (/^(`{3,}|~{3,})/.test(line.trimStart())) break
+    picked.push(line.trim())
+    if (picked.length >= FALLBACK_SUMMARY_MAX_LINES) break
+  }
+  if (picked.length === 0) return undefined
+  const fullCandidate = picked.join('\n')
+  let candidate = fullCandidate
+  const maxUtf16 = (() => {
+    let units = 0
+    let n = 0
+    for (const ch of candidate) {
+      if (n >= FALLBACK_SUMMARY_MAX_CHARS) break
+      units += ch.length
+      n += 1
+    }
+    return units
+  })()
+  if (Array.from(candidate).length > FALLBACK_SUMMARY_MAX_CHARS) {
+    const masked = maskInlineCode(candidate)
+    const minCut = Math.min(80, maxUtf16)
+    const outsideCode = pos => pos > 0 && pos <= candidate.length && !splitsSurrogate(candidate, pos) && masked[pos - 1] === candidate[pos - 1]
+    let cut = -1
+    for (let pos = maxUtf16; pos >= minCut && cut === -1; pos -= 1) {
+      if (outsideCode(pos) && /[。！!；;]/.test(candidate[pos - 1])) cut = pos
+    }
+    for (let pos = maxUtf16; pos >= minCut && cut === -1; pos -= 1) {
+      if (outsideCode(pos) && /\s/.test(candidate[pos - 1])) cut = pos
+    }
+    if (cut === -1) {
+      cut = maxUtf16
+      while (cut > minCut && splitsSurrogate(candidate, cut)) cut -= 1
+    }
+    // Never leave half an @mention at the end of the summary.
+    const mentions = /@[^\s@，。；：！？、,.;:!?]+/gu
+    for (const match of fullCandidate.matchAll(mentions)) {
+      if (match.index < cut && match.index + match[0].length > cut) {
+        cut = match.index
+        break
+      }
+    }
+    candidate = fullCandidate.slice(0, cut).trimEnd()
+  }
+  if (candidate === '') return undefined
+  if (lead !== '' && !mentionIn(candidate, lead)) candidate = `${lead} ${candidate}`
+  return candidate
+}
+
 // Splits a reply and decides whether its summary is shown by default.
 export function layerBotReply(raw, { keepFull = false, hasFiles = false, mentions = false } = {}) {
   const split = splitLayeredReply(raw)
