@@ -1,7 +1,7 @@
 import { createElement as h, useLayoutEffect } from 'react'
 import { call } from './api.js'
-import { isHex, inkText, paintCss } from './inks.js'
-import { DEFAULT_MASK, SHAPES, markupCache, maskOf } from './characters.js'
+import { isHex, inkText, paintCss } from '../shared/inks.js'
+import { DEFAULT_MASK, SHAPES, markupCache, maskOf } from '../shared/characters.js'
 import {
   assembleTeamActions,
   createBrowserController,
@@ -24,8 +24,8 @@ import { MENTION_ORIGIN, currentPart, mainViewSessionOf } from './text.js'
 import { createEarlierContinuation, jumpToMessageThroughHistory, messageJumpTarget, sessionHistoryPaging } from './message-jump.js'
 import { createRoomHistoryController, gateRoomHistory } from './room-history.js'
 import { createProgressiveController, gateProgressive } from './progressive-render.js'
-import { SHELL_CSS, CONVERSATION_CSS, botOwnCss, installStyles, installLastStyles, installCompiledStyles, RETURN_TOKENS } from './styles.js'
-import { UI_CSS } from './ui/index.js'
+import { BOT_BASE_TOKENS, SHELL_CSS, CONVERSATION_CSS, botOwnCss, installStyles, installLastStyles, installCompiledStyles, RETURN_TOKENS } from './styles.js'
+import { DEEP_VIEW_CSS, DEEP_VIEW_BLOCKS_CSS, UI_CSS } from './ui/index.js'
 import { DSH_CONVERSATION_CSS, DSH_SHELL_CSS, dshThemeCss } from './styles-dsh.js'
 import { installDshAdapter } from './adapter-dsh.js'
 import { lookOf } from './mark.js'
@@ -49,6 +49,7 @@ import { HANDOFF_CSS } from './handoff-card.js'
 import { COMPUTER_CSS } from './computer.js'
 import { PluginTail } from './plugin-tail.js'
 import { installHeaderNavigation } from './header-navigation.js'
+import { installBotConversationActive } from './bot-conversation-active.js'
 import { AssistantCell, TriggerCell, ProfileUpdateCell, TurnProcessCell, Nothing, CellEmpty, TurnTailCell, ToolCell } from './cells.js'
 import { SaveFileAction } from './file-save.js'
 import { fileMentionSource } from './mention-source.js'
@@ -208,9 +209,9 @@ export function apply(ctx) {
   // A navigation this plugin started: the surface effect trusts the id it lands on.
   let expected = null
   const setPlain = (plain) => surface.set(state => (state.plain === plain ? state : { ...state, plain }))
-  // A DSH Agent Session shows the plain conversation: the Bot details and browser
-  // panels would follow it and report it is not on the team, so they close.
-  const dropPanels = () => ui.set(state => (state.details || state.renaming ? { ...state, details: null, view: 'details', renaming: false, tab: null } : state))
+  // A DSH Agent Session shows the plain conversation: the Bot details, browser
+  // panels, and any active Live voice session close so nothing reopens on return.
+  const dropPanels = () => ui.set(state => (state.details || state.renaming || state.voice ? { ...state, details: null, view: 'details', renaming: false, tab: null, voice: null } : state))
   // Unread marks, reactions, visits and rescued drafts stay synced across windows and pagehide.
   ctx.effect(() => store.attachWindowListeners(window), 'ds-bot: follow other windows and visits')
   const refreshed = new Set()
@@ -803,7 +804,7 @@ export function apply(ctx) {
         progressiveController.clear()
         roomHistoryController.clearPending()
         const fromInbox = ui.getSnapshot().inbox === true
-        ui.set(state => ({ ...state, newChat: null, exchange: null, menu: null, palette: null, groupSearch: null, groupActivity: null, inbox: false, inboxTarget: fromInbox ? sessionId : null, details: null, view: 'details', renaming: false, tab: null, task: null, taskDeck: null }))
+        ui.set(state => ({ ...state, newChat: null, exchange: null, menu: null, palette: null, groupSearch: null, groupActivity: null, inbox: false, inboxTarget: fromInbox ? sessionId : null, details: null, view: 'details', renaming: false, tab: null, task: null, taskDeck: null, voice: null }))
         setPlain(true)
         show(sessionId)
       },
@@ -965,6 +966,110 @@ export function apply(ctx) {
           const conversation = ctx.uiConversation.binding(binding)
           const offChat = conversation.target('chat').subscribe(listener)
           const offOpen = conversation.openTurn.subscribe(listener)
+          return () => { offChat(); offOpen() }
+        } catch {
+          return () => {}
+        }
+      },
+      watchStream: (sessionId, listener) => {
+        try {
+          const binding = ctx.sessions.binding(sessionId)
+          if (binding === undefined || typeof listener !== 'function') return () => {}
+          const conversation = ctx.uiConversation.binding(binding)
+          let streamGen = 0
+          let activeAttempt = null
+          let lastStreamText = ''
+          let lastOpenTurn = null
+          // Baseline existing closed turns at subscribe time so historical replies
+          // are never spuriously spoken aloud when opening Live voice on an old chat.
+          let lastClosedTurn = -1
+          {
+            const initSnap = conversation.target('chat').getSnapshot()
+            const initOpen = conversation.openTurn.getSnapshot()
+            const initTurns = initSnap?.timeline?.turns
+            if (initTurns) {
+              for (const key of initTurns.keys()) {
+                if (Number.isInteger(key) && key !== initOpen && key > lastClosedTurn) {
+                  lastClosedTurn = key
+                }
+              }
+            }
+          }
+          const notify = () => {
+            const snap = conversation.target('chat').getSnapshot()
+            const openTurn = conversation.openTurn.getSnapshot()
+            const turns = snap?.timeline?.turns
+            if (!turns) return
+            if (Number.isInteger(openTurn)) {
+              if (openTurn !== lastOpenTurn) {
+                if (activeAttempt !== null) {
+                  listener('stream', { sessionId, attemptId: activeAttempt, phase: 'end' })
+                  activeAttempt = null
+                }
+                lastOpenTurn = openTurn
+                lastStreamText = ''
+              }
+              const loc = turns.get(openTurn)
+              const liveText = (loc?.data?.get('turn-tail')?.closing?.blocks ?? [])
+                .filter(b => b.kind === 'text' && typeof b.text === 'string')
+                .map(b => b.text)
+                .join('\n\n')
+              if (!liveText) {
+                // Closing text cleared between steps (e.g. tool call or mid-turn steer);
+                // close the previous generation so the next step mints a fresh attemptId.
+                if (activeAttempt !== null) {
+                  listener('stream', { sessionId, attemptId: activeAttempt, phase: 'end' })
+                  activeAttempt = null
+                  lastStreamText = ''
+                }
+                return
+              }
+              if (liveText !== lastStreamText) {
+                const resetGeneration = activeAttempt === null || (lastStreamText !== '' && !liveText.startsWith(lastStreamText))
+                if (resetGeneration) {
+                  if (activeAttempt !== null) {
+                    listener('stream', { sessionId, attemptId: activeAttempt, phase: 'end' })
+                  }
+                  activeAttempt = `turn:${openTurn}:gen:${++streamGen}`
+                  listener('stream', { sessionId, attemptId: activeAttempt, phase: 'start' })
+                }
+                lastStreamText = liveText
+                listener('stream', { sessionId, attemptId: activeAttempt, text: liveText, cumulative: true })
+              }
+            } else {
+              let maxTurn = -1
+              for (const key of turns.keys()) if (Number.isInteger(key) && key > maxTurn) maxTurn = key
+              let emittedSettled = false
+              if (maxTurn >= 0 && maxTurn !== lastClosedTurn) {
+                const closed = closingReplyText(snap, maxTurn)
+                if (typeof closed === 'string' && closed !== '') {
+                  const settledAttempt = activeAttempt
+                  lastClosedTurn = maxTurn
+                  lastOpenTurn = null
+                  lastStreamText = ''
+                  activeAttempt = null
+                  emittedSettled = true
+                  // Deliver settled reply BEFORE ending the attempt so Cascade reconciles
+                  // any extra closing tokens against the active splitter without re-reading,
+                  // and include the active attemptId so retired zero-text turns match directly.
+                  listener('message', {
+                    sessionId,
+                    item: { kind: 'bot', text: closed, turn: maxTurn, ...(settledAttempt ? { attemptId: settledAttempt } : {}) },
+                  })
+                  if (settledAttempt !== null) {
+                    listener('stream', { sessionId, attemptId: settledAttempt, phase: 'end' })
+                  }
+                }
+              }
+              if (!emittedSettled && activeAttempt !== null) {
+                listener('stream', { sessionId, attemptId: activeAttempt, phase: 'end' })
+                activeAttempt = null
+                lastStreamText = ''
+              }
+            }
+          }
+          const offChat = conversation.target('chat').subscribe(notify)
+          const offOpen = conversation.openTurn.subscribe(notify)
           return () => { offChat(); offOpen() }
         } catch {
           return () => {}
@@ -1373,6 +1478,7 @@ export function apply(ctx) {
     () => installCompiledStyles(ANNOTATION_CSS, 'text-annotation'),
     () => installMentions(),
     () => installAtMenu(),
+    () => installBotConversationActive({ uiConversation: ctx.uiConversation, sessions: ctx.sessions, roster }),
     installHeader,
     () => shadow('conversation.chat.text-interaction', { key: 'quote', priority: BOT_PRIORITY, locale: 'messageQuotes', inject: face }, TextSelectionAction),
     () => shadow('conversation.chat.node', { key: 'assistant-step', priority: BOT_PRIORITY, locale: 'chat', inject: assistantFace }, RoomAssistantCell),
@@ -1463,12 +1569,13 @@ export function apply(ctx) {
       priority: BOT_PRIORITY,
       select: owner => (owner.pendingInteraction?.kind === 'question' || owner.pendingInteraction?.kind === 'approval' ? owner.pendingInteraction : null),
     }, SuppressTakeover),
-    () => shadow('conversation.input.dock', { id: 'bot-tail', order: -100, priority: BOT_PRIORITY, inject: face }, PluginTail),
     // The shell's own queue dock lists every queued inbox row as the user's
     // drafts — including the team's relayed mail. Reusing its id puts ours in
     // its cell; it lists only the sends the user authored (#663).
     () => shadow('conversation.input.dock', { id: 'queue', order: 20, priority: BOT_PRIORITY, inject: queueFace }, SessionQueueDock),
   ]
+  // Classic mode keeps the Bot question tail without taking over DSH's composer.
+  shadow('conversation.input.dock', { id: 'bot-tail', order: -100, priority: BOT_PRIORITY, inject: face }, PluginTail)
   // The return button belongs to neither group: it renders only in Agent mode.
   ctx.effect(() => installCompiledStyles(RETURN_TOKENS + RETURN_CSS, 'return'), 'ds-bot: return styles')
   ctx.effect(() => installCompiledStyles(COMPUTER_CSS, 'computer'), 'ds-bot: computer styles')
@@ -1662,6 +1769,7 @@ export function apply(ctx) {
 
   ctx.effect(() => {
     const offPluginSurface = watchPluginSurface(surface, call, error => actions.reportError(error, 'surface'))
+    let offClassicCards
     const groups = surfaceGroups({ shell: installShell, conversation: installConversation }, {
       onError: (_group, error) => actions.reportError(new Error(t('Bot mode could not be set up here: {error}', { error: error?.message ?? String(error) })), 'surface'),
     })
@@ -1703,7 +1811,14 @@ export function apply(ctx) {
       verifyTimer = setTimeout(verifySidebar, 250)
     }
     const reconcile = () => {
-      groups.reconcile(groupsFor(surface.getSnapshot()))
+      const snapshot = surface.getSnapshot()
+      groups.reconcile(groupsFor(snapshot))
+      if (snapshot.mode === 'agent') {
+        offClassicCards ??= installCompiledStyles(BOT_BASE_TOKENS + DEEP_VIEW_CSS + DEEP_VIEW_BLOCKS_CSS, 'classic-cards')
+      } else {
+        offClassicCards?.()
+        offClassicCards = undefined
+      }
       clearTimeout(verifyTimer)
       verifyAttempts = 0
       verifyTimer = setTimeout(verifySidebar, 250)
@@ -1716,6 +1831,7 @@ export function apply(ctx) {
       unsub()
       clearTimeout(verifyTimer)
       groups.dispose()
+      offClassicCards?.()
     }
   }, 'ds-bot: surface')
 }

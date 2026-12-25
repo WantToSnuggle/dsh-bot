@@ -51,7 +51,7 @@ export function teamActions({ call, after, partFor, roster, ui, live, cards, hel
   }
   const clearShortcutsPatch = state => (state.shortcuts ? { shortcuts: false } : {})
   // `id` opens one Bot (page 'bots') or one group chat (page 'groups').
-  const openSettings = (page = 'general', id = null) => { ui.set(state => ({ ...state, ...clearShortcutsPatch(state), settings: { page, id }, menu: null, palette: null, newChat: null })) }
+  const openSettings = (page = 'overview', id = null) => { ui.set(state => ({ ...state, ...clearShortcutsPatch(state), settings: { page, id }, menu: null, palette: null, newChat: null })) }
   const MAX_TURN_CLOCK_SESSIONS = 40
   const turnClockOrder = new Set()
   const setTurnClock = (state, sessionId, turns) => {
@@ -491,6 +491,8 @@ export function teamActions({ call, after, partFor, roster, ui, live, cards, hel
     releasePrivate: id => after(call('private-release', { id })),
     duplicateBot: id => after(call('duplicate-bot', { id })),
     setPrefs: prefs => after(call('set-prefs', prefs)),
+    // Plans only: what it returns is shown first and saved through the actions above.
+    planSettings: (request, signal) => call('settings-intent', request, signal),
     // Background pictures and a chat's own background (docs/plans/2026-11-21-appearance.md).
     addBackground: image => call('background-add', { image }),
     setChatBackground: body => after(call('set-chat-background', body)),
@@ -514,6 +516,7 @@ export function teamActions({ call, after, partFor, roster, ui, live, cards, hel
         ...(options.mode === 'steer' || options.mode === 'queue' ? { mode: options.mode } : {}),
         ...(options.images?.length ? { images: options.images } : {}),
         ...(options.files?.length ? { files: options.files } : {}),
+        ...(options.liveContext?.active === true ? { liveContext: options.liveContext } : {}),
       }
       const dispatch = async body => {
         const result = await call('send', body)
@@ -635,6 +638,9 @@ export function teamActions({ call, after, partFor, roster, ui, live, cards, hel
     setDeepseekServices: patch => after(call('deepseek-services-config', patch)),
     // One short piece of speech; the caller queues and plays the WAV it gets back.
     synthesizeSpeech: (body, signal) => call('deepseek-synthesize', body, signal),
+    // Live Realtime front-end availability & ephemeral token minting (keys stay on host).
+    liveRealtimeStatus: () => call('live-realtime-status', {}),
+    createRealtimeSession: (body, signal) => call('live-realtime-session', body ?? {}, signal),
     phoneSet: settings => after(call('phone-set', settings)),
     phonePair: () => after(call('phone-pair')),
     phonePairCancel: () => after(call('phone-pair-cancel')),
@@ -1727,6 +1733,7 @@ export function assembleTeamActions({
     closingReply: (sessionId, turn) => host.closingReply?.(sessionId, turn),
     turnFacts: sessionId => host.turnFacts?.(sessionId),
     watchTurns: (sessionId, listener) => host.watchTurns?.(sessionId, listener) ?? (() => {}),
+    watchStream: (sessionId, listener) => host.watchStream?.(sessionId, listener) ?? (() => {}),
 
     draftFiles: ids => host.drafts?.draftFiles?.(ids) ?? [],
     restoreDraftFiles: (sessionId, files) => host.drafts?.restoreDraftFiles?.(sessionId, files) ?? [],

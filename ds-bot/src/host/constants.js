@@ -87,12 +87,11 @@ export const TEAM_TOOLS = [
   'request_secret', 'list_secrets', VAULT_SHELL_TOOL, 'group_relay', 'read_own_chat',
   'read_group_chat', 'bot_remember', 'bot_forget', 'bot_recall', 'read_browser', 'open_browser', 'read_document',
   'list_capabilities', 'save_capability', 'delete_capability',
-  'attach_capability', 'detach_capability', 'use_pack', 'drop_pack', 'mcp_tools', 'group_goal', 'group_task', 'list_connectors', 'request_connector', 'retry_connector',
+  'attach_capability', 'detach_capability', 'use_pack', 'drop_pack', 'group_goal', 'group_task', 'list_connectors', 'request_connector', 'retry_connector',
+  'mcp_search', 'mcp_call',
   'open_canvas', 'open_reader',
+  'watch', 'unwatch', 'list_watches', 'read_event',
 ]
-// Large MCP servers stay out of a Bot's initial tool snapshot and are loaded on demand.
-export const MCP_TOOLS_TOOL = 'mcp_tools'
-export const DEFERRED_MCP_GROUP_MIN_TOOLS = 24
 // Team-meta, memory, and status-inspection tools do not count as external work progress
 // when checking Bot-to-Bot or group ping-pong loops.
 export const NON_WORK_TOOLS = new Set([
@@ -100,7 +99,7 @@ export const NON_WORK_TOOLS = new Set([
   'list_bots', 'list_bot_models', 'post_to_group', 'group_relay',
   'bot_remember', 'bot_forget', 'bot_recall', 'remember', 'forget', 'recall',
   'read_own_chat', 'read_group_chat',
-  'list_secrets', 'list_capabilities', 'list_connectors', 'mcp_tools',
+  'list_secrets', 'list_capabilities', 'list_connectors', 'mcp_search',
 ])
 export const isWorkTool = name => typeof name === 'string' && name !== '' && !NON_WORK_TOOLS.has(name)
 
@@ -187,6 +186,7 @@ export const GROUP_ONLY_TOOLS = [
 // Catalog feature-pack tools: hidden when a Bot has no catalog packs attached and no
 // packs currently loaded in the session.
 export const CATALOG_PACK_TOOLS = ['use_pack', 'drop_pack']
+export const LAZY_MCP_TOOLS = ['mcp_search', 'mcp_call']
 
 // Team tools unconditionally refused inside legacy background task sessions.
 export const TASK_HIDDEN_TEAM_TOOLS = [
@@ -269,4 +269,3 @@ export const safeSendConfirmErrorCode = (errorOrCode) => {
 // this idle grace period and resume transparently from disk on next use.
 export const SESSION_IDLE_UNLOAD_MS = 5 * 60_000
 export const SESSION_IDLE_SWEEP_MS = 60_000
-

@@ -28,7 +28,7 @@ export function useRosterPick(useRoster, fields) {
   })
 }
 
-export { lruGet, lruSet } from './lru.js'
+export { lruGet, lruSet } from '../shared/lru.js'
 
 // Lazy viewport gates only need to know whether this document has a comparable viewport.
 // Reading clientHeight forces layout, so a positive result is reused per document; zero

@@ -23,13 +23,16 @@ import { phoneRoutes } from './phone.js'
 import { providerRoutes } from './providers.js'
 import { telemetryRoutes } from './telemetry.js'
 import { mcpCallsRoutes } from './mcp-calls.js'
+import { isHiddenPeerTurnFor } from './steer.js'
 import { sideAppRoutes } from './side-app.js'
 import { localAgentAccountRoutes } from './local-agents/index.js'
 import { xaiPlanRoutes } from './xai-plan.js'
 import { scheduleScriptRoutes } from './script-schedules.js'
 import { REMOTE_CORRUPT_SESSION_MESSAGE } from '../shared/session-corruption.js'
 import { sessionRecoveryRoutes } from './session-recovery.js'
+import { settingsIntentRoutes } from './settings-intent.js'
 import { inboxRoutes } from './inbox.js'
+import { formatLiveContextHeader, liveVoiceRoutes } from './live-realtime.js'
 
 // Remaining inline `switch (endpoint)` cases in `handle()` below. Kept in exact parity with
 // the AST of `switch (endpoint)` (guarded by `test/channel-registry.test.js`) and ratcheted
@@ -816,12 +819,16 @@ export function install(rt) {
   registerChannelRoutes('script-schedules', scheduleScriptRoutes(rt))
   registerChannelRoutes('inbox', inboxRoutes(rt))
   registerChannelRoutes('session-recovery', sessionRecoveryRoutes(rt))
+  registerChannelRoutes('settings-intent', settingsIntentRoutes(rt))
+  const liveVoiceLifetime = new AbortController()
+  registerChannelRoutes('live-voice', liveVoiceRoutes(rt, { signal: liveVoiceLifetime.signal }))
 
-  const readGroupRows = (body) => {
+  const readGroupRows = async (body) => {
     const room = rt.roomOf(body?.roomId) ?? rt.roomOf(rt.pastOwners.get(body?.roomId)?.roomId)
     const from = Number(body?.from)
     const to = body?.to === undefined ? undefined : Number(body.to)
     if (room === undefined || !Number.isInteger(from) || (to !== undefined && !Number.isInteger(to))) return { rows: [], open: false, speaking: [] }
+    if (typeof rt.ledger?.openAsync === 'function') await rt.ledger.openAsync(`group-${room.id}`)
     const view = rt.groupRowsView(room.id, from, to, typeof body?.anchor === 'string' ? body.anchor : undefined)
     // The newest call's rows grow while the group works; who is answering shows under them.
     const active = view.open && rt.roomActive(room.id)
@@ -835,7 +842,7 @@ export function install(rt) {
         await rt.load()
         const requests = Array.isArray(body?.requests) ? body.requests : []
         if (requests.length > 256) throw Object.assign(new Error('Too many group-rows requests'), { code: 'bot/invalid' })
-        return { results: requests.map(request => readGroupRows(request)) }
+        return { results: await Promise.all(requests.map(request => readGroupRows(request))) }
       },
     },
   })
@@ -1283,7 +1290,12 @@ export function install(rt) {
         case 'room-progress': {
           // Any part id of the group's own Session means the group itself.
           const room = rt.roomOf(body.roomId) ?? rt.roomOf(rt.pastOwners.get(body.roomId)?.roomId)
-          return ok([...rt.roomProgress.entries()].filter(([, entry]) => entry.roomId === (room?.id ?? body.roomId)).map(([callId, entry]) => ({ callId, replies: rt.groupRows(entry.roomId, entry.from, undefined, entry.anchor), speaking: entry.slots.filter(slot => slot.status === 'speaking').map(slot => slot.id) })))
+          const targetRoomId = room?.id ?? body.roomId
+          const hasProgress = room !== undefined && [...rt.roomProgress.values()].some(entry => entry.roomId === room.id)
+          if (hasProgress && typeof rt.ledger?.openAsync === 'function') {
+            await rt.ledger.openAsync(`group-${room.id}`)
+          }
+          return ok([...rt.roomProgress.entries()].filter(([, entry]) => entry.roomId === targetRoomId).map(([callId, entry]) => ({ callId, replies: rt.groupRows(entry.roomId, entry.from, undefined, entry.anchor), speaking: entry.slots.filter(slot => slot.status === 'speaking').map(slot => slot.id) })))
         }
         // Search a group's messages, newest first, each hit with its neighbours.
         // `before` (a seq) or `offset` continues into older hits.
@@ -1291,6 +1303,7 @@ export function install(rt) {
           await rt.load()
           const room = rt.roomOf(body.roomId) ?? rt.roomOf(rt.pastOwners.get(body.roomId)?.roomId)
           if (room === undefined) return fail('Unknown group chat', 'bot/not-found')
+          if (typeof rt.ledger?.openAsync === 'function') await rt.ledger.openAsync(`group-${room.id}`)
           return ok(rt.groupSearch(room.id, body.query, { before: body.before, offset: body.offset }))
         }
         // Whether a turn's change review can still be opened: the Host serves a turn's
@@ -1300,11 +1313,14 @@ export function install(rt) {
         // The rows a settled round of a group chat shows, from its book.
         case 'group-rows': {
           await rt.load()
-          return ok(readGroupRows(body))
+          return ok(await readGroupRows(body))
         }
-        case 'group-relay-replies':
+        case 'group-relay-replies': {
           await rt.load()
+          const room = rt.roomOf(body.sessionId) ?? rt.roomOf(rt.pastOwners.get(body.sessionId)?.roomId)
+          if (room !== undefined && typeof rt.ledger?.openAsync === 'function') await rt.ledger.openAsync(`group-${room.id}`)
           return ok(rt.groupRelayReplies(body.sessionId, body.preview))
+        }
         case 'create-bot': {
           await rt.bootstrap()
           const bot = await rt.createBot({ name: body.name, role: body.role, color: body.color, instructions: body.instructions, brief: body.brief, avatar: body.avatar, model: body.model, effort: body.effort, workDir: body.workDir, extraDirs: body.extraDirs, agentPreset: body.agentPreset, section: body.section, sectionId: body.sectionId })
@@ -1831,6 +1847,8 @@ export function install(rt) {
               ...(entry.name ? { name: entry.name } : {}),
             })))
             const rawTimeZone = typeof body.timeZone === 'string' ? body.timeZone.trim() : ''
+            const liveHeader = formatLiveContextHeader(body.liveContext)
+            const promptText = text === '' ? '' : (liveHeader ? `${liveHeader}${text}` : text)
             delivered = await rt.sendUser({
               sessionId: body.sessionId,
               requestId,
@@ -1840,7 +1858,7 @@ export function install(rt) {
               mode,
               ...(rawTimeZone !== '' ? { timeZone: rawTimeZone } : {}),
               content: [
-                ...(text === '' ? [] : [{ type: 'text', text }]),
+                ...(promptText === '' ? [] : [{ type: 'text', text: promptText }]),
                 ...imageBlocks,
               ],
               ...(files.length > 0 ? { files } : {}),
@@ -3149,7 +3167,20 @@ export function install(rt) {
         blocks.splice(file.contentIndex ?? blocks.length, 0, { type: 'file', receiptId: receipt.receiptId })
       }
     }
-    await rt.ensureCapabilities(sessionId, { visible: true })
+    const isHiddenPeerTurnNow = () => isHiddenPeerTurnFor(rt, sessionId)
+    const capabilitiesReadyNow = rt.capabilitiesReady?.(sessionId) === true
+    // When steering an already-running session (not downgraded to 'queue' by a
+    // hidden peer turn) AND capabilities are already prepared/healthy, do not
+    // stall mid-turn user input behind a background reconciliation pass.
+    const liveRunningSteer = mode === 'steer'
+      && !isHiddenPeerTurnNow()
+      && ctx.get?.('agents')?.get?.(sessionId)?.status === 'running'
+      && capabilitiesReadyNow
+    if (liveRunningSteer) {
+      void Promise.resolve(rt.ensureCapabilities(sessionId)).catch(() => {})
+    } else {
+      await rt.ensureCapabilities(sessionId, { visible: true })
+    }
     // DSH's SessionCommandController.hasPromptRequest permanently deduplicates historical
     // inbox insertions even after a pre-user/message failure kills the claim; mint a fresh
     // internal rpcId once `findAdmittedForSend` proved the prior attempt is dead.
@@ -3180,11 +3211,13 @@ export function install(rt) {
     const promptRequestId = burnedBefore?.burned === true ? randomUUID() : requestId
     // Never inject user `mode: 'steer'` into a running hidden peer delegation turn:
     // degrade cleanly to `'queue'` so foreground user input stays in the user's turn.
-    const ownerBotId = rt.chatOwners.get(sessionId)
-    const liveEntry = ownerBotId !== undefined ? rt.live?.get(sessionId) : undefined
-    const activeInfo = liveEntry?.info ?? liveEntry?.pending ?? liveEntry?.claimed?.find(item => item?.silent !== true)
-    const hiddenPeerTurn = ownerBotId !== undefined && rt.isHiddenBotWorkTurn?.(ownerBotId, activeInfo) === true
-    const promptMode = mode === 'steer' && !hiddenPeerTurn ? 'steer' : 'queue'
+    const promptMode = mode === 'steer' && !isHiddenPeerTurnNow() ? 'steer' : 'queue'
+    let ensuredVisible = !liveRunningSteer
+    const ensureVisibleIfNeeded = async () => {
+      if (ensuredVisible) return
+      ensuredVisible = true
+      await rt.ensureCapabilities(sessionId, { visible: true })
+    }
     // Linked clients choose their own idempotency key; it must not claim another channel's ID.
     const registerOwner = ownerComposer && !promptRequestId.startsWith('im:') && !promptRequestId.startsWith('api:')
     if (registerOwner) {
@@ -3233,10 +3266,12 @@ export function install(rt) {
           throw error
         }
       }
+      if (promptMode === 'queue') await ensureVisibleIfNeeded()
       try {
         if (!await sendPrompt(promptMode)) return { sessionId, requestId: promptRequestId, deferred: true }
       } catch (error) {
         if (promptMode !== 'steer' || error?.code !== 'session/steer-unavailable') throw error
+        await ensureVisibleIfNeeded()
         if (!await sendPrompt('queue')) return { sessionId, requestId: promptRequestId, deferred: true }
       }
       rt.clearCorruptSession?.(sessionId)
@@ -3618,6 +3653,7 @@ export function install(rt) {
     // next owner.
     return () => {
       disposed = true
+      liveVoiceLifetime.abort()
       for (const finish of Array.from(activeHandoffWaiters)) finish()
       stagedUploads.disposeSync()
       staged.clear()
