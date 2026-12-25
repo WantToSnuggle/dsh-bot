@@ -12,7 +12,7 @@ import ReactDOM from 'react-dom'
 import { createRoot } from 'react-dom/client'
 import { build } from 'esbuild'
 import { createRuntime } from '../index.js'
-import { FALLBACK_SUMMARY_MAX_CHARS, FALLBACK_SUMMARY_MAX_LINES, FALLBACK_SUMMARY_MIN_CHARS, FALLBACK_SUMMARY_MIN_LINES, addressedToUser, fallbackReplySummary, layerBotReply, needsUserAttention, splitLayeredReply, summaryAllowed } from '../src/shared/reply-layers.js'
+import { FALLBACK_SUMMARY_MAX_CHARS, FALLBACK_SUMMARY_MAX_LINES, FALLBACK_SUMMARY_MIN_CHARS, FALLBACK_SUMMARY_MIN_LINES, addressedToUser, fallbackReplySummary, layerBotReply, needsLayeredReplyFormat, needsUserAttention, splitLayeredReply, summaryAllowed } from '../src/shared/reply-layers.js'
 import { stackReplies } from '../src/shared/group-replies.js'
 import { highlightMessage } from '../src/client/message-jump.js'
 import { fakeContext } from './fake-ctx.js'
@@ -326,6 +326,26 @@ test('fallbackReplySummary pins thresholds and extracts safe verbatim opening li
   assert.ok(!mentionSummary.includes('@'), 'cut backs off before partial mention so no half @token remains')
 })
 
+test('needsLayeredReplyFormat flags only long untagged non-exempt text', () => {
+  const longSafe = '核对完成，数据正常，耗时 2 秒。'.repeat(90)
+  assert.equal(needsLayeredReplyFormat(longSafe), true)
+  assert.equal(needsLayeredReplyFormat('已完成核对，全部正常。'), false)
+  assert.equal(needsLayeredReplyFormat(`<summary>核对通过。</summary>\n<detail>${longSafe}</detail>`), false)
+  assert.equal(needsLayeredReplyFormat('@Writer <summary>核对通过。</summary>\n<detail>明细正常。</detail>', { lead: '@Writer' }), false)
+  assert.equal(needsLayeredReplyFormat(longSafe, { hasFiles: true }), false)
+  assert.equal(needsLayeredReplyFormat(longSafe, { mentions: true }), false)
+  assert.equal(needsLayeredReplyFormat(`${longSafe}\n@用户 请知悉。`), false)
+  assert.equal(needsLayeredReplyFormat(`${longSafe}\n请问您选方案 A 还是方案 B？`), false)
+  assert.equal(needsLayeredReplyFormat(`部署失败：端口被占用。\n${longSafe}`), false)
+  assert.equal(needsLayeredReplyFormat(`\`\`\`js\n${longSafe}\n\`\`\``), false)
+  // "当前…" is a live status report, not a "当…时" hypothetical; "@用户" after a comma still addresses the user.
+  assert.equal(needsLayeredReplyFormat(`当前状态：构建失败需要回滚。\n${longSafe}`), false)
+  assert.equal(needsLayeredReplyFormat(`@Writer 当前状态：构建失败需要回滚。\n${longSafe}`), false)
+  assert.equal(needsLayeredReplyFormat(`结论如下，@用户 请查收。\n${longSafe}`), false)
+  assert.equal(addressedToUser('结论如下，@用户 请查收'), true)
+  assert.equal(addressedToUser('联系邮箱 someone@user.example.com'), false)
+})
+
 test('stackReplies lines up summaries with texts and leaves older rows without one', () => {
   const items = stackReplies([
     { botId: 'b', text: 'First full', summary: 'First', time: 1 },
@@ -579,9 +599,11 @@ test('postToRoom honors layerLead for delegated goals while keeping keepFull and
 
   const delegateTool = rt.teamTools.find(entry => entry.name === 'delegate_work')
   assert.match(delegateTool.description, /<summary>\/<detail>/)
+  assert.match(delegateTool.description, /REJECTED at the tool call/)
   const goalDescription = delegateTool.parameters.properties.goal.description
   assert.match(goalDescription, /start the goal itself with <summary>\.\.\.<\/summary>/)
   assert.match(goalDescription, /@target mention is added to both summary and full text automatically/)
+  assert.match(goalDescription, /is refused right away \(not posted, no work created\)/)
 })
 
 test('host auto-layers untagged long Bot replies at ledger write while keeping text verbatim and exceptions full', async (t) => {
@@ -710,7 +732,8 @@ test('host member turn streams full interim text, collapses the final reply, and
   assert.ok(longInterimRow, 'long untagged interim line reached the room')
   assert.equal(longInterimRow.summary, undefined, 'long streaming interim text never auto-folds')
   // And the prompt teaches the host fallback rule so Bots still prefer explicit tags.
-  assert.match(prompt, /Host enforcement|host enforcement|auto-folds/i)
+  assert.match(prompt, /host enforcement BOUNCES an untagged non-exempt reply/)
+  assert.match(prompt, /the host auto-folds any still-untagged reply to its opening 1-3 lines/)
   const final = rows.find(row => row.text?.includes('npm test 输出：3 passed，0 failed。'))
   assert.ok(final, 'final reply reached the room')
   assert.equal(final.summary, '3 项测试通过，耗时 2.1 秒。')

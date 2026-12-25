@@ -332,7 +332,7 @@ test('a cached closed range renders when near without refetching after remount',
   mounted.unmount()
 })
 
-test('settled relay call with an active round keeps replies full until the round finishes', async () => {
+test('summarized replies fold while the round is still active, and summary-less rows stay full', async () => {
   const { api, mount, observers, timers } = await loadGroupReplies({ defaultRect: FAR_RECT })
   api.settledRows.clear()
   const parts = makeParts()
@@ -343,7 +343,10 @@ test('settled relay call with an active round keeps replies full until the round
     groupRows: async () => {
       rowsCalls += 1
       return {
-        rows: [{ botId: 'writer', text: 'Summary\n\nFull detail', summary: 'Summary', roomSeq: 5 }],
+        rows: [
+          { botId: 'writer', text: 'Summary\n\nFull detail', summary: 'Summary', roomSeq: 5 },
+          { botId: 'writer', text: 'Interim progress without summary', roomSeq: 6 },
+        ],
         open: true,
         active,
       }
@@ -360,7 +363,12 @@ test('settled relay call with an active round keeps replies full until the round
   await flush()
   assert.equal(rowsCalls, 1)
   const liveMessage = () => find(mounted.tree, item => item.type === parts.GroupMessage)
-  assert.equal(liveMessage().props.summaries, undefined, 'an active round shows the full reply while a member is still answering')
+  assert.deepEqual(
+    Array.from(liveMessage().props.summaries),
+    ['Summary', undefined],
+    'active round folds rows that already carry a summary and leaves summary-less rows expanded',
+  )
+  assert.deepEqual(Array.from(liveMessage().props.texts), ['Summary\n\nFull detail', 'Interim progress without summary'])
 
   active = false
   const pending = [...timers.entries()].at(-1)
@@ -369,8 +377,7 @@ test('settled relay call with an active round keeps replies full until the round
   await pending[1].fn()
   await flush()
   assert.equal(rowsCalls, 2)
-  assert.deepEqual(Array.from(liveMessage().props.summaries), ['Summary'], 'the finished round collapses to its summary')
-  assert.deepEqual(Array.from(liveMessage().props.texts), ['Summary\n\nFull detail'])
+  assert.deepEqual(Array.from(liveMessage().props.summaries), ['Summary', undefined], 'summaries stay aligned after the round finishes')
   mounted.unmount()
   assert.equal(timers.size, 0)
 })
@@ -400,16 +407,24 @@ test('offscreen unsettled and legacy-preview rows defer their subscriptions unti
   const liveMessage = find(live.tree, item => item.type === parts.GroupMessage)
   assert.ok(liveMessage)
   assert.deepEqual(Array.from(liveMessage.props.texts), ['Live reply'])
+  assert.deepEqual(Array.from(liveMessage.props.summaries), [undefined], 'summary-less live progress stays full')
   live.unmount()
   assert.equal(timers.size, 0, 'unmounting the near row clears its poller timer')
 
-  // While the round is still open, progress rows keep the full text even if they carry a summary.
+  // Live progress rows with a persisted summary fold; rows without one stay full.
   const layeredLive = mount(api.GroupReplies, props(parts, {
     callId: 'call-live',
     done: false,
     content: '',
     actions: {
-      roomProgress: async () => [{ callId: 'call-live', replies: [{ botId: 'writer', text: 'Summary\n\nFull detail', summary: 'Summary' }], speaking: [] }],
+      roomProgress: async () => [{
+        callId: 'call-live',
+        replies: [
+          { botId: 'writer', text: 'Summary\n\nFull detail', summary: 'Summary' },
+          { botId: 'writer', text: 'Live progress without summary' },
+        ],
+        speaking: [],
+      }],
       openGroupActivity() {},
     },
   }))
@@ -420,7 +435,7 @@ test('offscreen unsettled and legacy-preview rows defer their subscriptions unti
   await flush()
   const streamingMessage = find(layeredLive.tree, item => item.type === parts.GroupMessage)
   assert.ok(streamingMessage)
-  assert.equal(streamingMessage.props.summaries, undefined, 'live progress keeps the full text')
+  assert.deepEqual(Array.from(streamingMessage.props.summaries), ['Summary', undefined], 'live rows fold only when a summary exists')
   layeredLive.unmount()
   assert.equal(timers.size, 0)
 

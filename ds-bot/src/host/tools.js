@@ -32,7 +32,7 @@ import { splitRef, unquote } from './text.js'
 import { activeTasksOf, foregroundAddress, ownChatSessions } from './threads.js'
 import { captureMentionRefs, mentionSpans } from '../shared/mentions.js'
 import { stripToolCallTags } from '../shared/assistant-text.js'
-import { splitLayeredReply } from '../shared/reply-layers.js'
+import { needsLayeredReplyFormat, splitLayeredReply } from '../shared/reply-layers.js'
 import { compactToolSchema, inlineToolSchemaRefs, plainToolSchema } from './tool-schema.js'
 import { orderToolsByStability } from './tool-bucket-order.js'
 import { deepViewErrorHint, resolveViewInput, showViewDescription, showViewParameters, viewCardText } from '../deep-view/core.js'
@@ -1017,10 +1017,10 @@ export function install(rt) {
 
   rt.teamTools.push(defineTool({
     name: 'delegate_work',
-    description: 'Delegate a concrete task or specific question to another Bot on the team. By default, the final reply returns to the caller and closes the tracked work. Do not delegate back to a Bot already waiting on your work. In a group chat, set the "to" parameter to the exact name of one group member. Mentions in your group replies are for display only. In your own chat, use note_bot for silent updates, or cancel_work to stop open work. Never delegate thanks, acknowledgements, wrap-ups, or "收工/待命". In a group chat the goal itself is also shown to the user: write long goals with <summary>/<detail> layering as described for goal, or keep them short; untagged long goals are auto-folded by the host from their opening lines.',
+    description: 'Delegate a concrete task or specific question to another Bot on the team. By default, the final reply returns to the caller and closes the tracked work. Do not delegate back to a Bot already waiting on your work. In a group chat, set the "to" parameter to the exact name of one group member. Mentions in your group replies are for display only. In your own chat, use note_bot for silent updates, or cancel_work to stop open work. Never delegate thanks, acknowledgements, wrap-ups, or "收工/待命". In a group chat the goal itself is also shown to the user: long goals MUST use <summary>/<detail> or stay short — untagged non-exempt long goals are REJECTED at the tool call and bounced for rewrite.',
     parameters: {
       to: { type: 'string', required: true, description: 'Exact Bot name from list_bots' },
-      goal: { type: 'string', required: true, description: 'Self-contained task to execute or specific question to answer; the other Bot cannot see this conversation. In a group chat this goal is posted directly to the group for the user to read: keep short goals plain, and for a long goal start the goal itself with <summary>...</summary> (1-3 conclusion-first lines, naming who it is for first) followed by <detail>...</detail> (complete self-contained task detail, tags on their own lines). The @target mention is added to both summary and full text automatically, so start with <summary> rather than @Name. Mandatory host fallback: any untagged long goal (over 800 characters or 10 non-empty lines) is folded by the host to its opening lines (up to 3 lines / 240 characters) with @target kept in summary, so put the real conclusion first rather than relying on the fallback; explicit <summary>/<detail> always takes priority. Unchanged exceptions stay full text: @user/@all mentions, questions to the user, approvals, blockers/failures, file attachments, keepFull, and short goals; mentioning other group Bots inside detail does not prevent layering.' },
+      goal: { type: 'string', required: true, description: 'Self-contained task to execute or specific question to answer; the other Bot cannot see this conversation. In a group chat this goal is posted directly to the group for the user to read: keep short goals plain, and for a long goal start the goal itself with <summary>...</summary> (1-3 conclusion-first lines, naming who it is for first) followed by <detail>...</detail> (complete self-contained task detail, tags on their own lines). The @target mention is added to both summary and full text automatically, so start with <summary> rather than @Name. Strict tool-time enforcement: an untagged non-exempt goal over 800 characters or 10 non-empty lines is refused right away (not posted, no work created); call delegate_work again with the layered goal. Non-group delegations and unchanged exceptions are never bounced: short goals, @user/@all mentions, user questions, approvals, blockers/failures, or file attachments; mentioning other group Bots inside detail does not prevent layering.' },
       follow_up_to: { type: 'string', description: 'For a distinct task prompted by a completed result, cite the reference in this turn (e.g. W7 in chat, G12 in a group). Acknowledgements are not follow-ups.' },
       deliver_to: {
         type: 'string',
@@ -1097,6 +1097,10 @@ export function install(rt) {
       if (room !== undefined) {
         const refusal = groupRefusal(room, sender, target)
         if (refusal !== undefined) refuse(refusal)
+        // Reject before request admission, group post, or work creation; model retries by calling again.
+        if (needsLayeredReplyFormat(text.trim(), { lead: `@${target.name}` })) {
+          refuse(`Not sent: long group delegate_work goals (over 800 characters or 10 non-empty lines) must use <summary>/<detail> or stay short. Your goal was NOT posted to the group and no work was created. Call delegate_work again with goal starting directly with <summary>...</summary> (1-3 conclusion-first lines) followed by <detail>...</detail> (complete self-contained task detail with every fact preserved, tags on their own lines); the host adds @${target.name} to summary and full text. Plain text is only for short goals or goals that @mention the user/@all, ask the user a question, need approval, or report a blocker/failure.`)
+        }
         const activeWorks = worksOf(exec)
         if (waitsOnMember(rt.coordDb ?? state.roomBatches, room.id, sender.id, target.id, { callerWorkId: activeWorks[0] }) || rt.upstreamOf(activeWorks).has(target.id)) {
           refuse(`Not sent: ${target.name} is already waiting for your result. Write the result or blocking question in your reply.`)

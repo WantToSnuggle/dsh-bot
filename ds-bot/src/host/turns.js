@@ -11,6 +11,7 @@ import { splitRef, stripReasoning, textOf } from './text.js'
 import { threadCurrentOfPart } from './threads.js'
 import { viaOf } from '../shared/im-platforms.js'
 import { presentedFiles } from '../shared/group-replies.js'
+import { needsLayeredReplyFormat } from '../shared/reply-layers.js'
 import { localTeamCall } from './local-agents/engines.js'
 import { reminderText } from './schedules.js'
 import { usageChunk } from './usage.js'
@@ -222,6 +223,7 @@ const noticeStopReason = (source, content) => {
 
 const RETRY_TEXT = 'Your last reply wrote a tool call as plain text (<tool_call>…), so it did not run and nothing happened. Call the tool through the tool interface now, then reply as you meant to.'
 const RETRY_PROMISE_TEXT = 'Your last reply said you would start working, but you ended the turn without calling any tool, so nothing ran. Call the tools you need and do the work now. If your last reply already was your whole answer, reply [PASS]; it stays posted.'
+const LAYER_FORMAT_RETRY_TEXT = 'Your last group reply was not posted to the group: long group replies must use layered formatting. Reply again with only the rewritten reply as your final message and call no tools: start directly with <summary>...</summary> holding 1-3 conclusion-first lines (keep a leading @Name mention if your draft started with one), then <detail>...</detail> holding your complete answer with every fact, number, command, and file path preserved (never shorten or omit details), with the tags on their own lines.'
 // The turn number a running turn gets when it started before this plugin was loaded and
 // dsh does not say which number it has. dsh numbers turns from 1, so this one is unused.
 const RECOVERED_TURN = -1
@@ -340,6 +342,7 @@ export function install(rt) {
   }
   const retryWrittenCall = (id, info, opts) => retryTurn(id, info, 'your tool call did not run', RETRY_TEXT, opts)
   const retryPromisedWork = (id, info, opts) => retryTurn(id, info, 'you stopped before calling any tool', RETRY_PROMISE_TEXT, opts)
+  const retryLayeredReply = (id, info, opts) => retryTurn(id, info, 'your group reply needs <summary>/<detail> layering', LAYER_FORMAT_RETRY_TEXT, opts)
 
   /** @type {Map<string, {turn?:number, pending?:any, pendingText?:string, info?:any, texts:string[], opened?:boolean}>} */
   const live = new Map()
@@ -3829,7 +3832,15 @@ export function install(rt) {
         const promisedOnly = !wroteCall && failure === undefined && reason?.kind === 'completed'
           && toolCount === 0 && lastCalled !== true && info?.role === 'room' && !info.resultRef
           && promisesWork(lastText) && !rt.callsRoomMember?.(id, info, lastText)
-        const retry = !suppressed && (wroteCall || promisedOnly) && info?.retried !== true && !(info?.role === 'room' && stoppedRoomTurns.has(info.exchangeId))
+        // Format bounce rides the existing one-shot retry lifecycle (retried: true on the follow-up
+        // turn), so the bad draft never resolves a waiter, enters lateRoomReply, notifies turn/ended,
+        // or settles work; the next turn publishes once through the normal path (auto-fold if still bad).
+        const layerFormatRetry = !wroteCall && !promisedOnly && !cutOff && failure === undefined
+          && reason?.kind === 'completed' && info?.role === 'room' && info?.retried !== true
+          && state.questions?.[id] === undefined && state.views?.[id] === undefined
+          && !rt.waitsForApproval?.(id)
+          && needsLayeredReplyFormat((wroteCall ? texts.map(stripWrittenCalls) : texts).join('\n\n').trim(), { hasFiles: rt.hasGroupPresented?.(id) === true })
+        const retry = !suppressed && (wroteCall || promisedOnly || layerFormatRetry) && info?.retried !== true && !(info?.role === 'room' && stoppedRoomTurns.has(info.exchangeId))
         const carryRoomSteps = retry && localRoom && info?.exchangeId !== undefined
         const held = rt.groupOwners.has(id) && !carryRoomSteps ? rt.takeRoomSteps?.(id) ?? '' : ''
         entry.retrying = retry
@@ -3880,7 +3891,13 @@ export function install(rt) {
               void rt.settleRoomReports?.(rt.groupOwners.get(id).roomId).catch(err => rt.warn('ds-bot: group report settle in %s failed: %s', id, err))
             }
           }
-          if (promisedOnly) {
+          if (layerFormatRetry) {
+            roomWaiters.get(info.exchangeId)?.touch()
+            void retryLayeredReply(id, info, { retryDeliveryKey }).catch(error => {
+              onRetryFailed('ds-bot: asking %s to rewrite layered group reply failed: %s', error)
+              if (error?.delivered !== true) publishRoomTurnReply()
+            })
+          } else if (promisedOnly) {
             const opening = carryRoomSteps ? lastRoomParts ?? [] : [stripWrittenCalls(lastText ?? '')].filter(Boolean)
             if ((carryRoomSteps && shown) || opening.length > 0) rememberStopped(promisedOpenings, info.exchangeId)
             if (opening.length > 0) void rt.roomStepText?.(id, info, opening, !shown, { local: carryRoomSteps })?.catch(() => {})
@@ -4012,7 +4029,7 @@ export function install(rt) {
 
         const duration = since === undefined ? undefined : Date.now() - since
         // Route live room waiters / non-coordDb legacy exchanges (never double-deliver coordWorkId turns).
-        if (!retry && !suppressed && info?.role === 'room') {
+        function publishRoomTurnReply() {
           const waiter = roomWaiters.get(info.exchangeId)
           const stopped = stoppedRoomTurns.delete(info.exchangeId)
           if (waiter !== undefined) {
@@ -4028,6 +4045,9 @@ export function install(rt) {
               const split = abortedTurn ? undefined : groupReply()
               if (!abortedTurn) postHeldSteps(split.steps)
               roomWaiters.delete(info.exchangeId)
+              if (!abortedTurn && needsLayeredReplyFormat(split?.reply, { hasFiles: rt.hasGroupPresented?.(id) === true })) {
+                rt.warn?.('ds-bot: group reply in room %s still lacks <summary>/<detail> after format retry; publishing with host fallback fold', info.roomId ?? id)
+              }
               waiter.resolve(abortedTurn ? null : state.questions[id] !== undefined || state.views[id] !== undefined ? { answer: true, text: split.reply } : split.reply)
             }
           } else if (!stopped && reason?.kind !== 'aborted') {
@@ -4036,6 +4056,9 @@ export function install(rt) {
             if (failure !== undefined) void rt.lateRoomFailure?.(id, info, failure)
             else {
               const split = groupReply()
+              if (needsLayeredReplyFormat(split.reply, { hasFiles: rt.hasGroupPresented?.(id) === true })) {
+                rt.warn?.('ds-bot: late group reply in room %s still lacks <summary>/<detail> after format retry; publishing with host fallback fold', info.roomId ?? id)
+              }
               void Promise.resolve(rt.lateRoomReply?.(id, info, split.reply, { shown, toolCount: workToolCount, turn, duration, steps: split.steps }))
                 .catch(error => rt.warn('ds-bot: a late reply in %s was lost: %s', id, error))
             }
@@ -4047,7 +4070,9 @@ export function install(rt) {
           if (claimedRoomSources.length > 0 && (failure !== undefined || reason?.kind === 'aborted')) {
             settleUncommittedClaimedRoom(claimedRoomSources, { fail: failure !== undefined })
           }
-        } else if (!retry && !suppressed && speaksInGroup(id, info)) {
+        }
+        if (!retry && !suppressed && info?.role === 'room') publishRoomTurnReply()
+        else if (!retry && !suppressed && speaksInGroup(id, info)) {
           if (failure !== undefined) {
             const owner = rt.groupOwners.get(id)
             const waiterExchanges = new Set(

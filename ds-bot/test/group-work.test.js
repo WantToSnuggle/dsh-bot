@@ -437,27 +437,11 @@ test('delegate_work layered goals keep @target in summary, clean full text, and 
       summary: undefined,
       text: `@Writer 核对已启动。\n\n部署失败：端口被占用；${D}`,
     },
-    {
-      name: 'untagged long delegate_work goal auto-folds with @Writer kept at summary start',
-      goal: `请核对季度报告底稿：${'核对完成，数据正常，耗时 2 秒。'.repeat(70)}`,
-      marker: '核对完成，数据正常，耗时 2 秒。',
-      autoFold: true,
-      expectedText: `@Writer 请核对季度报告底稿：${'核对完成，数据正常，耗时 2 秒。'.repeat(70)}`,
-      expectedSummaryPrefix: '@Writer ',
-    },
-    {
-      name: 'alreadyCalls untagged long goal mentioning @Writer later still puts @Writer in auto summary',
-      goal: `请核对季度报告底稿（抄送 @Writer 知悉）：${'核对完成，数据正常，耗时 2 秒。'.repeat(70)}`,
-      marker: '（抄送 @Writer 知悉）',
-      autoFold: true,
-      expectedText: `请核对季度报告底稿（抄送 @Writer 知悉）：${'核对完成，数据正常，耗时 2 秒。'.repeat(70)}`,
-      expectedSummaryPrefix: '@Writer ',
-      containsOnly: true,
-    },
   ]
 
   for (const [index, sc] of scenarios.entries()) {
-    const host = await start(t)
+    await t.test(sc.name, async (subtest) => {
+    const host = await start(subtest)
     const first = host.round(`delegate-layer-${index}`, host.say('@Chief 安排一下核对任务'))
     await until(() => host.agentOf('ga').calls.length === 1)
     host.begin('ga')
@@ -466,8 +450,7 @@ test('delegate_work layered goals keep @target in summary, clean full text, and 
     host.finish('ga', '[PASS]')
     await until(() => host.agentOf('gb').calls.length === 1)
     const delivered = host.begin('gb')
-    const expectedDeliveredText = sc.autoFold ? sc.expectedText : sc.text
-    assert.ok(text(delivered).includes(expectedDeliveredText), `${sc.name}: target member receives the full clean text`)
+    assert.ok(text(delivered).includes(sc.text), `${sc.name}: target member receives the full clean text`)
     host.finish('gb', '@Chief 核对完成，底稿无误。')
     await until(() => host.agentOf('ga').calls.length === 2)
     host.begin('ga')
@@ -477,37 +460,230 @@ test('delegate_work layered goals keep @target in summary, clean full text, and 
     const records = rt.ledger.records('group-r1').filter(item => item.botId === 'a' && typeof item.text === 'string' && item.text.includes(sc.marker))
     assert.equal(records.length, 1, `${sc.name}: exactly one delegation record in ledger`)
     const record = records[0]
-    const expectedText = sc.autoFold ? sc.expectedText : sc.text
-    assert.equal(record.text, expectedText, `${sc.name}: ledger text is tag-free full text`)
+    assert.equal(record.text, sc.text, `${sc.name}: ledger text is tag-free full text`)
     assert.ok(!record.text.includes('<summary>') && !record.text.includes('<detail>'))
     const [row] = rt.groupRows('r1', record.seq, record.seq)
-    assert.equal(row.text, expectedText)
+    assert.equal(row.text, sc.text)
+    assert.equal(record.summary, sc.summary, `${sc.name}: ledger summary keeps @Writer`)
+    assert.equal(row.summary, sc.summary)
     const logged = rt.roomOf('r1').log.find(line => line.seq === record.seq)
-    assert.equal(logged?.text, expectedText, `${sc.name}: room log context keeps full text`)
-    if (sc.autoFold) {
-      assert.equal(typeof record.summary, 'string', `${sc.name}: untagged long goal gets fallback summary`)
-      assert.equal(record.summary, row.summary)
-      if (sc.containsOnly) assert.ok(record.summary.includes(sc.expectedSummaryPrefix.trim()), `${sc.name}: summary contains @Writer`)
-      else assert.ok(record.summary.startsWith(sc.expectedSummaryPrefix), `${sc.name}: summary starts with @Writer`)
-      assert.ok(Array.from(record.summary).length <= 240)
-      assert.ok(expectedText.startsWith(record.summary) || sc.expectedText.startsWith(record.summary) || record.summary.startsWith('@Writer '))
-    } else {
-      assert.equal(record.summary, sc.summary, `${sc.name}: ledger summary keeps @Writer`)
-      assert.equal(row.summary, sc.summary)
-      if (sc.summary === undefined) {
-        assert.equal('summary' in record, false)
-        assert.equal('summary' in row, false)
-      }
+    assert.equal(logged?.text, sc.text, `${sc.name}: room log context keeps full text`)
+    if (sc.summary === undefined) {
+      assert.equal('summary' in record, false)
+      assert.equal('summary' in row, false)
     }
     const refs = record.mentionRefs ?? []
     assert.ok(refs.length >= 1, `${sc.name}: mentionRefs captured`)
     for (const ref of refs) {
       assert.equal(record.text.slice(ref.start, ref.end), '@Writer', `${sc.name}: mentionRefs offsets follow clean text`)
     }
-    if (!(sc.autoFold && !expectedText.startsWith('@Writer'))) {
-      assert.ok(refs.some(ref => ref.start === 0), `${sc.name}: summary-start @Writer is mentioned at offset 0`)
-    }
+    assert.ok(refs.some(ref => ref.start === 0), `${sc.name}: summary-start @Writer is mentioned at offset 0`)
     assert.deepEqual(row.mentionRefs, record.mentionRefs)
+    })
+  }
+})
+
+test('untagged long delegate_work goals bounce at tool time without work or post until rewritten with tags', async (t) => {
+  const phrase = '核对完成，数据正常，耗时 2 秒。'
+  const badGoal = `请核对季度报告底稿并给出逐项明细：${phrase.repeat(70)}`
+  const goodSummary = '核对季度报告底稿并给出明细'
+  const goodGoal = `<summary>${goodSummary}</summary>\n<detail>${badGoal}</detail>`
+
+  // 1) Non-exempt long untagged goal: refused before admission/post/work, rewrite call succeeds.
+  await t.test('refused then layered rewrite accepted', async (subtest) => {
+    const host = await start(subtest)
+    const first = host.round('delegate-bounce-1', host.say('@Chief 安排核对任务'))
+    await until(() => host.agentOf('ga').calls.length === 1)
+    host.begin('ga')
+    const ledgerBefore = rt.ledger.records('group-r1').length
+    const worksBefore = rt.coordDb?.listWorks({ botId: 'b', limit: 200 })?.length ?? 0
+    await assert.rejects(
+      host.tool('delegate_work', { to: 'Writer', goal: badGoal }, 'ga'),
+      /must use <summary>\/<detail> or stay short.*no work was created/s,
+    )
+    assert.equal(rt.ledger.records('group-r1').length, ledgerBefore, 'rejected goal never entered ledger')
+    assert.equal(rt.roomOf('r1').log.some(line => line.botId === 'a' && line.text?.includes(phrase)), false, 'rejected goal never posted to room')
+    assert.equal(host.agentOf('gb').calls.length, 0, 'target Bot never woken by rejected goal')
+    assert.equal(rt.coordDb?.listWorks({ botId: 'b', limit: 200 })?.length ?? 0, worksBefore, 'no child work created for rejected goal')
+
+    // Rewrite with tags: now accepted and posted with @Writer in summary and full text.
+    const sent = await host.tool('delegate_work', { to: 'Writer', goal: goodGoal }, 'ga')
+    assert.match(sent, /^Called Writer in "Ops"/)
+    host.finish('ga', '[PASS]')
+    await until(() => host.agentOf('gb').calls.length === 1)
+    host.begin('gb')
+    host.finish('gb', '@Chief 核对完成，底稿无误。')
+    await until(() => host.agentOf('ga').calls.length === 2)
+    host.begin('ga')
+    host.finish('ga', '[PASS]')
+    await waitRound(first)
+
+    const records = rt.ledger.records('group-r1').filter(item => item.botId === 'a' && typeof item.text === 'string' && item.text.includes(phrase))
+    assert.equal(records.length, 1, 'only the rewritten compliant delegation is in ledger')
+    assert.equal(records[0].summary, `@Writer ${goodSummary}`)
+    assert.equal(records[0].text, `@Writer ${goodSummary}\n\n${badGoal}`)
+  })
+
+  // 2) Exemptions: untagged long goals with @用户 or a live blocker are NOT refused, and non-group goals are not checked.
+  for (const [name, goal, expectedSub] of [
+    ['@用户 exception goal stays plain', `请处理口径核对，@用户 需先确认。${phrase.repeat(70)}`, '@用户 需先确认'],
+    ['blocker goal stays plain', `当前状态：构建失败需要回滚。${phrase.repeat(70)}`, '构建失败需要回滚'],
+  ]) {
+    await t.test(name, async (subtest) => {
+    const host = await start(subtest)
+    const first = host.round(`delegate-exempt-${name}`, host.say('@Chief 安排核对任务'))
+    await until(() => host.agentOf('ga').calls.length === 1)
+    host.begin('ga')
+    const sent = await host.tool('delegate_work', { to: 'Writer', goal }, 'ga')
+    assert.match(sent, /^Called Writer in "Ops"/, name)
+    host.finish('ga', '[PASS]')
+    await until(() => host.agentOf('gb').calls.length === 1)
+    host.begin('gb')
+    host.finish('gb', '@Chief 已知悉并处理。')
+    await until(() => host.agentOf('ga').calls.length === 2)
+    host.begin('ga')
+    host.finish('ga', '[PASS]')
+    await waitRound(first)
+    const record = rt.ledger.records('group-r1').find(item => item.botId === 'a' && item.text?.includes(expectedSub))
+    assert.ok(record, `${name}: delegation posted`)
+    assert.equal(record.summary, undefined, `${name}: exemption goal not folded`)
+    })
+  }
+})
+
+test('non-group delegate_work goal never runs the group goal format gate', async (t) => {
+  const badGoal = `请核对季度报告底稿并给出逐项明细：${'核对完成，数据正常，耗时 2 秒。'.repeat(70)}`
+  const host = await start(t)
+  host.emit('a', 'turn/start', { turn: 1 })
+  const res = await host.tool('delegate_work', { to: 'Writer', goal: badGoal }, 'a')
+  assert.match(res, /^Delegated work #W\d+ to Writer/)
+  for (const work of rt.coordDb?.listWorks({ botId: 'b', activeOnly: true, limit: 200 }) ?? []) {
+    rt.coordDb.settleWork({ workId: work.workId, outcome: 'stopped', force: true })
+  }
+  host.emit('a', 'turn/end', { turn: 1, reason: { kind: 'completed' } })
+})
+
+test('untagged long group final replies bounce once for rewrite and publish only the compliant layered version', async (t) => {
+  const bad = '核对完成，数据正常，耗时 2 秒。'.repeat(90)
+  const goodSummary = '季度核对全部通过，12.5% 与底稿一致。'
+  const good = `<summary>${goodSummary}</summary>\n<detail>${bad}</detail>`
+  const host = await start(t)
+  const first = host.round('layer-bounce-inround', host.say('@Writer 请给出季度核对结论'))
+  await until(() => host.agentOf('gb').calls.length === 1)
+  const initial = host.begin('gb')
+  host.finish('gb', bad)
+
+  await settle(() => host.agentOf('gb').calls.length === 2, SETTLE_MS, 'format rewrite prompt delivered')
+  const retryMsg = host.begin('gb')
+  assert.equal(retryMsg.source.retried, true)
+  assert.equal(retryMsg.source.role, 'room')
+  assert.equal(retryMsg.source.exchangeId, initial.source.exchangeId, 'rewrite stays on the same exchange and waiter')
+  assert.match(text(retryMsg), /your group reply needs <summary>\/<detail> layering/)
+  assert.match(text(retryMsg), /<summary>\.\.\.<\/summary>/)
+  assert.match(text(retryMsg), /never shorten or omit details/)
+
+  // While bounced: user sees nothing of the bad draft and round/work is not settled.
+  assert.equal(first(), undefined, 'round has not settled the bad draft')
+  assert.equal(rt.ledger.records('group-r1').some(r => r.botId === 'b' && typeof r.text === 'string' && r.text.includes('耗时 2 秒')), false, 'bad draft absent from ledger')
+  assert.equal(rt.groupRows('r1', 0, rt.roomOf('r1').seq).some(r => typeof r.text === 'string' && r.text.includes('耗时 2 秒')), false, 'bad draft absent from groupRows')
+
+  host.finish('gb', good)
+  await waitRound(first)
+  assert.equal(host.agentOf('gb').calls.length, 2, 'no third wake after compliant rewrite')
+  const records = rt.ledger.records('group-r1').filter(r => r.botId === 'b' && typeof r.text === 'string' && r.text.includes('耗时 2 秒'))
+  assert.equal(records.length, 1, 'exactly one Writer reply in ledger')
+  assert.equal(records[0].summary, goodSummary)
+  assert.equal(records[0].text, `${goodSummary}\n\n${bad}`)
+  const [row] = rt.groupRows('r1', records[0].seq, records[0].seq)
+  assert.equal(row.summary, goodSummary)
+  assert.equal(row.text, `${goodSummary}\n\n${bad}`)
+  assert.ok(!row.text.includes('<summary>') && !row.text.includes('<detail>'))
+})
+
+test('still-untagged long reply after one rewrite uses auto-fold once, logs, and never loops', async (t) => {
+  const bad = '核对完成，数据正常，耗时 2 秒。'.repeat(90)
+  const host = await start(t)
+  const warns = []
+  const prevWarn = rt.warn
+  rt.warn = (...args) => { warns.push(args.map(String).join(' ')); return prevWarn?.(...args) }
+  t.after(() => { rt.warn = prevWarn })
+  const first = host.round('layer-bounce-exhaust', host.say('@Writer 请给出季度核对结论'))
+  await until(() => host.agentOf('gb').calls.length === 1)
+  host.begin('gb')
+  host.finish('gb', bad)
+  await settle(() => host.agentOf('gb').calls.length === 2, SETTLE_MS, 'first format rewrite prompt delivered')
+  host.begin('gb')
+  host.finish('gb', bad)
+  await waitRound(first)
+
+  assert.equal(host.agentOf('gb').calls.length, 2, 'never retries more than once')
+  const records = rt.ledger.records('group-r1').filter(r => r.botId === 'b' && typeof r.text === 'string' && r.text.includes('耗时 2 秒'))
+  assert.equal(records.length, 1, 'fallback publishes exactly once')
+  assert.equal(records[0].text, bad, 'fallback keeps full text verbatim')
+  assert.equal(typeof records[0].summary, 'string')
+  assert.ok(records[0].summary.length <= 240)
+  assert.ok(records[0].summary.startsWith('核对完成'))
+  const [row] = rt.groupRows('r1', records[0].seq, records[0].seq)
+  assert.equal(row.summary, records[0].summary)
+  assert.ok(warns.some(w => w.includes('still lacks <summary>/<detail>') && w.includes('fallback fold')), 'fallback fold is logged')
+})
+
+test('late untagged long group reply bounces once before lateRoomReply and only compliant version lands', async (t) => {
+  const bad = '核对完成，数据正常，耗时 2 秒。'.repeat(90)
+  const goodSummary = '迟到核对结果：全部通过。'
+  const good = `<summary>${goodSummary}</summary>\n<detail>${bad}</detail>`
+  const host = await start(t)
+  const exchangeId = 'late-layer-bounce-1'
+  host.emit('gb', 'turn/start', { turn: 1 })
+  host.emit('gb', 'user/message', { content: [{ type: 'text', text: 'go' }], source: { kind: SOURCE_KIND, role: 'room', exchangeId, roomId: 'r1' } })
+  host.emit('gb', 'assistant/message', { message: { content: [{ type: 'text', text: bad }] } })
+  host.emit('gb', 'turn/end', { turn: 1, reason: { kind: 'completed' } })
+
+  await settle(() => host.agentOf('gb').calls.length === 1, SETTLE_MS, 'late rewrite prompt delivered')
+  assert.equal(host.agentOf('r1').calls.length, 0, 'bad late reply never enqueued to room')
+  assert.equal(rt.ledger.records('group-r1').some(r => r.botId === 'b' && typeof r.text === 'string' && r.text.includes('耗时 2 秒')), false, 'bad late reply never in ledger')
+
+  const retryMsg = host.agentOf('gb').calls[0]
+  assert.equal(retryMsg.source.retried, true)
+  assert.equal(retryMsg.source.exchangeId, exchangeId)
+  host.emit('gb', 'turn/start', { turn: 2 })
+  host.emit('gb', 'user/message', { content: retryMsg.content, source: retryMsg.source })
+  host.emit('gb', 'assistant/message', { message: { content: [{ type: 'text', text: good }] } })
+  host.emit('gb', 'turn/end', { turn: 2, reason: { kind: 'completed' } })
+
+  await settle(() => host.agentOf('r1').calls.length >= 1, SETTLE_MS, 'compliant late reply enqueued to room')
+  const post = host.takePost()
+  const lateRound = host.round('late-layer-room', post)
+  await waitRound(lateRound)
+  const records = rt.ledger.records('group-r1').filter(r => r.botId === 'b' && typeof r.text === 'string' && r.text.includes('耗时 2 秒'))
+  assert.equal(records.length, 1, 'exactly one compliant late reply in ledger')
+  assert.equal(records[0].summary, goodSummary)
+  assert.equal(records[0].text, `${goodSummary}\n\n${bad}`)
+})
+
+test('short, @user, user-question, and blocker group replies are never bounced for format', async (t) => {
+  const phrase = '核对完成，数据正常，耗时 2 秒。'
+  const cases = [
+    ['short reply', '已完成核对，全部正常。'],
+    ['@用户 mention long reply', `核对结论如下。\n@用户 请知悉此项结果。\n${phrase.repeat(90)}`],
+    ['@all broadcast long reply', `核对结论如下。\n@all 周知。\n${phrase.repeat(90)}`],
+    ['user question long reply', `整理了两个方案。\n请问您选方案 A 还是方案 B？\n${phrase.repeat(90)}`],
+    ['blocker long reply', `当前进度说明。\n构建失败需要回滚。\n${phrase.repeat(90)}`],
+  ]
+  for (const [name, replyText] of cases) {
+    await t.test(name, async (subtest) => {
+    const host = await start(subtest)
+    const first = host.round(`no-bounce-${name}`, host.say('@Writer 请回复'))
+    await until(() => host.agentOf('gb').calls.length === 1)
+    host.begin('gb')
+    host.finish('gb', replyText)
+    await waitRound(first)
+    assert.equal(host.agentOf('gb').calls.length, 1, `${name}: never bounced to a second turn`)
+    const rows = rt.groupRows('r1', 0, rt.roomOf('r1').seq).filter(r => r.botId === 'b' && typeof r.text === 'string' && r.text.includes('核对'))
+    assert.equal(rows.length, 1, `${name}: published once`)
+    assert.equal(rows[0].text, replyText, `${name}: published full text`)
+    assert.equal(rows[0].summary, undefined, `${name}: exception not folded`)
+    })
   }
 })
 
