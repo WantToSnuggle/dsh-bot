@@ -4,7 +4,7 @@ import { DEFAULT_MASK } from '../shared/characters.js'
 import { MENTION_ORIGIN } from './text.js'
 import { SPRING_LIST, SPRING_SHAPE, SPRING_SLIDE, SPRING_TAP, SPRING_STRETCH, SPRING_POP, spring } from './motion.js'
 import { DSH_NARROW } from './frame-layout.js'
-export { installStyles, installLastStyles, installCompiledStyles } from './style-install.js'
+export { installStyles, installLastStyles, installCompiledStyles, installReusableStyles, installReusableLastStyles, releaseReusableStyles } from './style-install.js'
 
 // The pill stretches for "Memory updated" on SPRING_STRETCH, and its icon pops on
 // SPRING_POP; it closes on SPRING_SHAPE.

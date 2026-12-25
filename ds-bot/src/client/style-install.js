@@ -63,6 +63,11 @@ function compileFragmentSelectors(text, names) {
 }
 
 const compiledEntries = new Set()
+// Reusable sheets (the Bot surface's mode-scoped styles) sleep instead of being
+// detached: Chromium keeps their parsed CSSOM, so returning to Bot mode does not
+// re-parse hundreds of KB of CSS. They stay inert with media="not all" until reused.
+const sleepingStyles = new Map()
+const sleepingPlainStyles = new Map()
 const sheetCache = new WeakMap()
 let headObserver = null
 let headTimer = 0
@@ -161,22 +166,87 @@ function syncHeadWatchers() {
   }
 }
 
-export function installCompiledStyles(source, tag) {
+function takeSleepingStyle(tag, text) {
+  const list = sleepingStyles.get(tag)
+  if (!list) return undefined
+  for (let i = list.length - 1; i >= 0; i -= 1) {
+    if (list[i].text !== text) continue
+    const [entry] = list.splice(i, 1)
+    if (list.length === 0) sleepingStyles.delete(tag)
+    return entry
+  }
+  return undefined
+}
+
+function sleepStyle(entry) {
+  entry.style.media = 'not all'
+  const list = sleepingStyles.get(entry.tag) ?? []
+  list.push(entry)
+  sleepingStyles.set(entry.tag, list)
+}
+
+function installReusablePlainStyles(tag, last) {
+  let style = sleepingPlainStyles.get(tag)
+  if (style) {
+    sleepingPlainStyles.delete(tag)
+    style.media = ''
+    if (!style.isConnected) document.head.appendChild(style)
+  } else {
+    style = last ? installLastStyles(tag) : installStyles('', tag)
+  }
+  if (last) lastSheet = style
+  let disposed = false
+  return {
+    style,
+    dispose: () => {
+      if (disposed) return
+      disposed = true
+      style.media = 'not all'
+      sleepingPlainStyles.set(tag, style)
+    },
+  }
+}
+
+// Theme/appearance/user sheets are rewritten by render(); keeping their parsed
+// nodes asleep in place preserves their exact cascade position across mode switches.
+export function installReusableStyles(tag) { return installReusablePlainStyles(tag, false) }
+export function installReusableLastStyles(tag) { return installReusablePlainStyles(tag, true) }
+
+// Plugin teardown drops every sleeping sheet so a disposed/reloaded module leaves nothing behind.
+export function releaseReusableStyles() {
+  for (const list of sleepingStyles.values()) for (const entry of list) entry.style.remove()
+  sleepingStyles.clear()
+  for (const style of sleepingPlainStyles.values()) style.remove()
+  sleepingPlainStyles.clear()
+}
+
+export function installCompiledStyles(source, tag, reuse = false) {
   const text = scaleCss(source)
   const needsCompile = /\[class\*="_[\w-]+"\]/.test(text)
-  const style = installStyles(needsCompile ? '' : text, tag)
-  const entry = { style, text, needsCompile, disposed: false, sheetNames: null }
+  let entry = reuse ? takeSleepingStyle(tag, text) : undefined
+  if (entry) {
+    entry.disposed = false
+    entry.style.media = ''
+    if (!entry.style.isConnected) document.head.appendChild(entry.style)
+  } else {
+    const style = installStyles(needsCompile ? '' : text, tag)
+    entry = { style, tag, text, needsCompile, disposed: false, sheetNames: null }
+  }
   compiledEntries.add(entry)
   if (needsCompile) {
     entry.sheetNames = currentSheetNames()
     const next = compileFragmentSelectors(text, entry.sheetNames)
-    if (style.textContent !== next) style.textContent = next
+    if (entry.style.textContent !== next) entry.style.textContent = next
   }
   syncHeadWatchers()
+  let released = false
   return () => {
+    if (released) return
+    released = true
     entry.disposed = true
     compiledEntries.delete(entry)
     syncHeadWatchers()
-    style.remove()
+    if (reuse) sleepStyle(entry)
+    else entry.style.remove()
   }
 }

@@ -17,7 +17,7 @@ const { JSDOM } = requireHarness('jsdom')
 // motion.js; they run in each test's jsdom document through the vm context.
 const { outputFiles } = await build({
   stdin: {
-    contents: "export { SHELL_CSS, CONVERSATION_CSS, botOwnCss, installStyles, installCompiledStyles } from './src/client/styles.js'",
+    contents: "export { SHELL_CSS, CONVERSATION_CSS, botOwnCss, installStyles, installCompiledStyles, installReusableStyles, installReusableLastStyles, releaseReusableStyles } from './src/client/styles.js'",
     resolveDir: PLUGIN,
   },
   bundle: true, format: 'cjs', platform: 'browser', write: false, logLevel: 'silent',
@@ -204,6 +204,94 @@ test('mounting and unmounting compiled styles twice leaves no extra nodes', asyn
   }
   await tick()
   assert.equal(tagged(document).length, 0)
+})
+
+test('reusable compiled styles sleep inert, wake the same parsed node, and release on teardown', async () => {
+  const { window, module } = bench([])
+  const { installCompiledStyles, releaseReusableStyles } = module.exports
+  const { document } = window
+  const dispose = installCompiledStyles('.b{position:fixed}', 'shell', true)
+  const [style] = tagged(document, 'shell')
+  assert.ok(style.isConnected)
+  const parsedSheet = style.sheet
+
+  dispose()
+  dispose()
+  await tick()
+  assert.equal(style.isConnected, true, 'a sleeping sheet stays connected to keep its parsed CSSOM')
+  assert.equal(style.media, 'not all')
+  assert.equal(tagged(document, 'shell').length, 1, 'double dispose cannot pool the same node twice')
+
+  const wake = installCompiledStyles('.b{position:fixed}', 'shell', true)
+  assert.equal(tagged(document, 'shell')[0], style, 'the mode switch wakes the existing style node')
+  assert.equal(style.media, '')
+  assert.equal(style.sheet, parsedSheet)
+  assert.equal(tagged(document).length, 1)
+
+  wake()
+  await tick()
+  releaseReusableStyles()
+  await tick()
+  assert.equal(style.isConnected, false)
+  const late = document.createElement('style')
+  document.head.appendChild(late)
+  await tick()
+  assert.equal(style.isConnected, false, 'released sleeping sheets cannot be resurrected')
+})
+
+test('reuse does not share sheets across changed content and still removes non-reused styles', async () => {
+  const { window, module } = bench([])
+  const { installCompiledStyles, releaseReusableStyles } = module.exports
+  const { document } = window
+  const disposeOld = installCompiledStyles('.old{color:red}', 'shell', true)
+  const [oldStyle] = tagged(document, 'shell')
+  disposeOld()
+
+  const disposeNew = installCompiledStyles('.new{color:blue}', 'shell', true)
+  await tick()
+  assert.equal(tagged(document, 'shell').length, 2)
+  assert.equal(oldStyle.media, 'not all')
+  const active = tagged(document, 'shell').filter(style => style.media !== 'not all')
+  assert.deepEqual(active.map(style => style.textContent), ['.new{color:blue}'])
+
+  const plain = installCompiledStyles('.plain{display:block}', 'plain')
+  const plainNode = tagged(document, 'plain')[0]
+  plain()
+  assert.equal(plainNode.isConnected, false)
+  disposeNew()
+  releaseReusableStyles()
+  await tick()
+  assert.equal(tagged(document).length, 0)
+})
+
+test('reusable theme/user styles sleep in place, stay last, and release on teardown', async () => {
+  const { window, module } = bench([])
+  const { installStyles, installReusableStyles, installReusableLastStyles, releaseReusableStyles } = module.exports
+  const { document } = window
+  const theme = installReusableStyles('theme')
+  theme.style.textContent = ':root{--x:1}'
+  const user = installReusableLastStyles('user-stylesheet')
+  user.style.textContent = '.mine{color:red}'
+  installStyles('.later{display:block}', 'later')
+  assert.equal([...document.head.querySelectorAll('style[data-dsh-bot]')].at(-1), user.style, 'the user stylesheet stays after every DS Bot sheet')
+
+  theme.dispose()
+  theme.dispose()
+  await tick()
+  assert.equal(theme.style.isConnected, true)
+  assert.equal(theme.style.media, 'not all')
+  const resumedTheme = installReusableStyles('theme')
+  assert.equal(resumedTheme.style, theme.style)
+  assert.equal(theme.style.media, '')
+  user.dispose()
+  assert.equal(user.style.media, 'not all')
+  assert.equal([...document.head.querySelectorAll('style[data-dsh-bot]')].at(-1), user.style)
+
+  resumedTheme.dispose()
+  releaseReusableStyles()
+  await tick()
+  assert.equal(theme.style.isConnected, false)
+  assert.equal(user.style.isConnected, false)
 })
 
 test('the chat-room rule is installed through installStyles, so it is owned too', () => {

@@ -966,9 +966,23 @@ test('Classic Agent mode keeps Bot questions answerable without taking over the 
     const sidebar = host.slots.entries('sidebar.workspaces')[0]
     const { actions } = sidebar.options.inject()
     assert.ok(host.slots.entries('conversation.composer').length > 0, 'the Bot composer override was active before switching')
+    const botStyleCount = document.head.querySelectorAll('style[data-dsh-bot]').length
+    const activeStyleOrder = () => [...document.head.querySelectorAll('style[data-dsh-bot]')]
+      .filter(style => style.media !== 'not all').map(style => style.dataset.dshBot)
+    const initialStyleOrder = activeStyleOrder()
+    const conversationStyle = [...document.head.querySelectorAll('style[data-dsh-bot]')].find(style => style.dataset.dshBot === 'conversation')
     actions.setSurface('agent')
+    await delay(0)
 
     assert.equal(host.slots.entries('conversation.composer').length, 0, 'DSH owns its composer in Classic mode')
+    assert.equal(conversationStyle.isConnected, true, 'mode-scoped CSS sleeps connected instead of reparsing on return')
+    assert.equal(conversationStyle.media, 'not all')
+    actions.setSurface('bot')
+    await delay(0)
+    assert.equal(conversationStyle.media, '', 'returning to DS Bot re-enables the same stylesheet')
+    assert.deepEqual(activeStyleOrder(), initialStyleOrder, 'mode toggles preserve the original cascade order')
+    assert.ok(document.head.querySelectorAll('style[data-dsh-bot]').length <= botStyleCount + 1, 'mode toggles do not duplicate style nodes')
+    actions.setSurface('agent')
     const entries = host.slots.entries('conversation.input.dock').filter(entry => entry.options.id === 'bot-tail')
     assert.equal(entries.length, 1, 'the Bot card contribution stays available in Classic mode')
     const [tail] = entries

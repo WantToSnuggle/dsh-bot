@@ -47445,6 +47445,8 @@ function compileFragmentSelectors(text, names2) {
   });
 }
 var compiledEntries = /* @__PURE__ */ new Set();
+var sleepingStyles = /* @__PURE__ */ new Map();
+var sleepingPlainStyles = /* @__PURE__ */ new Map();
 var sheetCache = /* @__PURE__ */ new WeakMap();
 var headObserver = null;
 var headTimer = 0;
@@ -47541,23 +47543,84 @@ function syncHeadWatchers() {
     headLoadAttached = false;
   }
 }
-function installCompiledStyles(source, tag) {
+function takeSleepingStyle(tag, text) {
+  const list = sleepingStyles.get(tag);
+  if (!list) return void 0;
+  for (let i = list.length - 1; i >= 0; i -= 1) {
+    if (list[i].text !== text) continue;
+    const [entry] = list.splice(i, 1);
+    if (list.length === 0) sleepingStyles.delete(tag);
+    return entry;
+  }
+  return void 0;
+}
+function sleepStyle(entry) {
+  entry.style.media = "not all";
+  const list = sleepingStyles.get(entry.tag) ?? [];
+  list.push(entry);
+  sleepingStyles.set(entry.tag, list);
+}
+function installReusablePlainStyles(tag, last) {
+  let style = sleepingPlainStyles.get(tag);
+  if (style) {
+    sleepingPlainStyles.delete(tag);
+    style.media = "";
+    if (!style.isConnected) document.head.appendChild(style);
+  } else {
+    style = last ? installLastStyles(tag) : installStyles("", tag);
+  }
+  if (last) lastSheet = style;
+  let disposed = false;
+  return {
+    style,
+    dispose: () => {
+      if (disposed) return;
+      disposed = true;
+      style.media = "not all";
+      sleepingPlainStyles.set(tag, style);
+    }
+  };
+}
+function installReusableStyles(tag) {
+  return installReusablePlainStyles(tag, false);
+}
+function installReusableLastStyles(tag) {
+  return installReusablePlainStyles(tag, true);
+}
+function releaseReusableStyles() {
+  for (const list of sleepingStyles.values()) for (const entry of list) entry.style.remove();
+  sleepingStyles.clear();
+  for (const style of sleepingPlainStyles.values()) style.remove();
+  sleepingPlainStyles.clear();
+}
+function installCompiledStyles(source, tag, reuse = false) {
   const text = scaleCss(source);
   const needsCompile = /\[class\*="_[\w-]+"\]/.test(text);
-  const style = installStyles(needsCompile ? "" : text, tag);
-  const entry = { style, text, needsCompile, disposed: false, sheetNames: null };
+  let entry = reuse ? takeSleepingStyle(tag, text) : void 0;
+  if (entry) {
+    entry.disposed = false;
+    entry.style.media = "";
+    if (!entry.style.isConnected) document.head.appendChild(entry.style);
+  } else {
+    const style = installStyles(needsCompile ? "" : text, tag);
+    entry = { style, tag, text, needsCompile, disposed: false, sheetNames: null };
+  }
   compiledEntries.add(entry);
   if (needsCompile) {
     entry.sheetNames = currentSheetNames();
     const next = compileFragmentSelectors(text, entry.sheetNames);
-    if (style.textContent !== next) style.textContent = next;
+    if (entry.style.textContent !== next) entry.style.textContent = next;
   }
   syncHeadWatchers();
+  let released = false;
   return () => {
+    if (released) return;
+    released = true;
     entry.disposed = true;
     compiledEntries.delete(entry);
     syncHeadWatchers();
-    style.remove();
+    if (reuse) sleepStyle(entry);
+    else entry.style.remove();
   };
 }
 
@@ -135999,9 +136062,12 @@ ${rules.join("\n")}` : rules.join("\n");
   };
   const shownSessionId = () => mainViewSessionOf(ctx.sessions.list.getSnapshot())?.id;
   const installTheme = () => {
-    const style = installStyles("", "theme");
-    const look = installStyles("", "appearance");
-    const userSheet = installLastStyles("user-stylesheet");
+    const themeSheet = installReusableStyles("theme");
+    const style = themeSheet.style;
+    const lookSheet = installReusableStyles("appearance");
+    const look = lookSheet.style;
+    const userStyle = installReusableLastStyles("user-stylesheet");
+    const userSheet = userStyle.style;
     let key = "";
     let releaseTokens = null;
     let activeTheme = null;
@@ -136075,7 +136141,8 @@ ${rules.join("\n")}` : rules.join("\n");
       if (document.body.style.getPropertyValue("--bt-msg-w") !== msgW) document.body.style.setProperty("--bt-msg-w", msgW);
       const flatW = String(flatWidth / 100);
       if (document.body.style.getPropertyValue("--bt-flat-w") !== flatW) document.body.style.setProperty("--bt-flat-w", flatW);
-      style.textContent = themeCss(themes[id], accent) + dshThemeCss(themes[id]);
+      const themeText = themeCss(themes[id], accent) + dshThemeCss(themes[id]);
+      if (style.textContent !== themeText) style.textContent = themeText;
       activeTheme = themes[id];
       skin.apply();
       const release2 = releaseTokens;
@@ -136104,8 +136171,8 @@ ${rules.join("\n")}` : rules.join("\n");
       stopSafe();
       setPinnedPicture(pictureOwner, void 0);
       disposePictureCache();
-      look.remove();
-      userSheet.remove();
+      lookSheet.dispose();
+      userStyle.dispose();
       offTheme();
       if (skinRaf && typeof cancelAnimationFrame === "function") cancelAnimationFrame(skinRaf);
       observer2?.disconnect();
@@ -136119,7 +136186,7 @@ ${rules.join("\n")}` : rules.join("\n");
         delete document.body.dataset.btOs;
         document.body.style.removeProperty("--bt-msg-w");
         document.body.style.removeProperty("--bt-flat-w");
-        style.remove();
+        themeSheet.dispose();
       }
     };
   };
@@ -137009,7 +137076,7 @@ ${rules.join("\n")}` : rules.join("\n");
         shellSheets -= 1;
       };
     },
-    ...SHELL_SHEETS.map(([text, tag]) => () => installCompiledStyles(text, tag)),
+    ...SHELL_SHEETS.map(([text, tag]) => () => installCompiledStyles(text, tag, true)),
     () => installDshAdapter(document, (sync2) => {
       const updateCover = () => sync2(coversConversation(ui.getSnapshot()));
       updateCover();
@@ -137031,11 +137098,11 @@ ${rules.join("\n")}` : rules.join("\n");
     () => shadow("shell.overlay", { id: "bot-toast", order: 60, inject: face2 }, ErrorToast)
   ];
   const installConversation = () => [
-    () => installCompiledStyles(CONVERSATION_CSS, "conversation"),
-    () => installCompiledStyles(DSH_CONVERSATION_CSS, "dsh-conversation"),
-    () => installCompiledStyles(TURN_ERROR_CSS, "turn-errors"),
-    () => installCompiledStyles(QUEUE_CSS, "queue"),
-    () => installCompiledStyles(ANNOTATION_CSS, "text-annotation"),
+    () => installCompiledStyles(CONVERSATION_CSS, "conversation", true),
+    () => installCompiledStyles(DSH_CONVERSATION_CSS, "dsh-conversation", true),
+    () => installCompiledStyles(TURN_ERROR_CSS, "turn-errors", true),
+    () => installCompiledStyles(QUEUE_CSS, "queue", true),
+    () => installCompiledStyles(ANNOTATION_CSS, "text-annotation", true),
     () => installMentions(),
     () => installAtMenu(),
     () => installBotConversationActive({ uiConversation: ctx.uiConversation, sessions: ctx.sessions, roster }),
@@ -137354,7 +137421,7 @@ ${rules.join("\n")}` : rules.join("\n");
       const snapshot = surface.getSnapshot();
       groups.reconcile(groupsFor(snapshot));
       if (snapshot.mode === "agent") {
-        offClassicCards ??= installCompiledStyles(BOT_BASE_TOKENS + DEEP_VIEW_CSS + DEEP_VIEW_BLOCKS_CSS, "classic-cards");
+        offClassicCards ??= installCompiledStyles(BOT_BASE_TOKENS + DEEP_VIEW_CSS + DEEP_VIEW_BLOCKS_CSS, "classic-cards", true);
       } else {
         offClassicCards?.();
         offClassicCards = void 0;
@@ -137372,6 +137439,7 @@ ${rules.join("\n")}` : rules.join("\n");
       clearTimeout(verifyTimer);
       groups.dispose();
       offClassicCards?.();
+      releaseReusableStyles();
     };
   }, "ds-bot: surface");
 }

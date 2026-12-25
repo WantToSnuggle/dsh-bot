@@ -24,7 +24,7 @@ import { MENTION_ORIGIN, currentPart, mainViewSessionOf } from './text.js'
 import { createEarlierContinuation, jumpToMessageThroughHistory, messageJumpTarget, sessionHistoryPaging } from './message-jump.js'
 import { createRoomHistoryController, gateRoomHistory } from './room-history.js'
 import { createProgressiveController, gateProgressive } from './progressive-render.js'
-import { BOT_BASE_TOKENS, SHELL_CSS, CONVERSATION_CSS, botOwnCss, installStyles, installLastStyles, installCompiledStyles, RETURN_TOKENS } from './styles.js'
+import { BOT_BASE_TOKENS, SHELL_CSS, CONVERSATION_CSS, botOwnCss, installStyles, installCompiledStyles, installReusableStyles, installReusableLastStyles, releaseReusableStyles, RETURN_TOKENS } from './styles.js'
 import { DEEP_VIEW_CSS, DEEP_VIEW_BLOCKS_CSS, UI_CSS } from './ui/index.js'
 import { DSH_CONVERSATION_CSS, DSH_SHELL_CSS, dshThemeCss } from './styles-dsh.js'
 import { installDshAdapter } from './adapter-dsh.js'
@@ -384,10 +384,15 @@ export function apply(ctx) {
   // The Session the main view holds open, if any.
   const shownSessionId = () => mainViewSessionOf(ctx.sessions.list.getSnapshot())?.id
   const installTheme = () => {
-    const style = installStyles('', 'theme')
+    // Keep theme sheets asleep in their original positions through Classic mode, then
+    // rewrite the same parsed nodes on return so cascade order matches a cold mount.
+    const themeSheet = installReusableStyles('theme')
+    const style = themeSheet.style
     // The appearance, and the user's own stylesheet after every DS Bot sheet.
-    const look = installStyles('', 'appearance')
-    const userSheet = installLastStyles('user-stylesheet')
+    const lookSheet = installReusableStyles('appearance')
+    const look = lookSheet.style
+    const userStyle = installReusableLastStyles('user-stylesheet')
+    const userSheet = userStyle.style
     let key = ''
     let releaseTokens = null
     let activeTheme = null
@@ -464,7 +469,8 @@ export function apply(ctx) {
       if (document.body.style.getPropertyValue('--bt-msg-w') !== msgW) document.body.style.setProperty('--bt-msg-w', msgW)
       const flatW = String(flatWidth / 100)
       if (document.body.style.getPropertyValue('--bt-flat-w') !== flatW) document.body.style.setProperty('--bt-flat-w', flatW)
-      style.textContent = themeCss(themes[id], accent) + dshThemeCss(themes[id])
+      const themeText = themeCss(themes[id], accent) + dshThemeCss(themes[id])
+      if (style.textContent !== themeText) style.textContent = themeText
       activeTheme = themes[id]
       skin.apply()
       const release = releaseTokens
@@ -493,8 +499,8 @@ export function apply(ctx) {
       stopSafe()
       setPinnedPicture(pictureOwner, undefined)
       disposePictureCache()
-      look.remove()
-      userSheet.remove()
+      lookSheet.dispose()
+      userStyle.dispose()
       offTheme()
       if (skinRaf && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(skinRaf)
       observer?.disconnect()
@@ -508,7 +514,7 @@ export function apply(ctx) {
         delete document.body.dataset.btOs
         document.body.style.removeProperty('--bt-msg-w')
         document.body.style.removeProperty('--bt-flat-w')
-        style.remove()
+        themeSheet.dispose()
       }
     }
   }
@@ -1449,7 +1455,7 @@ export function apply(ctx) {
   const sidebarInject = () => ({ actions, hooks: { ...face().hooks, botCompletions } })
   const installShell = () => [
     () => { shellSheets += 1; return () => { shellSheets -= 1 } },
-    ...SHELL_SHEETS.map(([text, tag]) => () => installCompiledStyles(text, tag)),
+    ...SHELL_SHEETS.map(([text, tag]) => () => installCompiledStyles(text, tag, true)),
     () => installDshAdapter(document, sync => {
       const updateCover = () => sync(coversConversation(ui.getSnapshot()))
       updateCover()
@@ -1471,11 +1477,11 @@ export function apply(ctx) {
     () => shadow('shell.overlay', { id: 'bot-toast', order: 60, inject: face }, ErrorToast),
   ]
   const installConversation = () => [
-    () => installCompiledStyles(CONVERSATION_CSS, 'conversation'),
-    () => installCompiledStyles(DSH_CONVERSATION_CSS, 'dsh-conversation'),
-    () => installCompiledStyles(TURN_ERROR_CSS, 'turn-errors'),
-    () => installCompiledStyles(QUEUE_CSS, 'queue'),
-    () => installCompiledStyles(ANNOTATION_CSS, 'text-annotation'),
+    () => installCompiledStyles(CONVERSATION_CSS, 'conversation', true),
+    () => installCompiledStyles(DSH_CONVERSATION_CSS, 'dsh-conversation', true),
+    () => installCompiledStyles(TURN_ERROR_CSS, 'turn-errors', true),
+    () => installCompiledStyles(QUEUE_CSS, 'queue', true),
+    () => installCompiledStyles(ANNOTATION_CSS, 'text-annotation', true),
     () => installMentions(),
     () => installAtMenu(),
     () => installBotConversationActive({ uiConversation: ctx.uiConversation, sessions: ctx.sessions, roster }),
@@ -1814,7 +1820,7 @@ export function apply(ctx) {
       const snapshot = surface.getSnapshot()
       groups.reconcile(groupsFor(snapshot))
       if (snapshot.mode === 'agent') {
-        offClassicCards ??= installCompiledStyles(BOT_BASE_TOKENS + DEEP_VIEW_CSS + DEEP_VIEW_BLOCKS_CSS, 'classic-cards')
+        offClassicCards ??= installCompiledStyles(BOT_BASE_TOKENS + DEEP_VIEW_CSS + DEEP_VIEW_BLOCKS_CSS, 'classic-cards', true)
       } else {
         offClassicCards?.()
         offClassicCards = undefined
@@ -1832,6 +1838,7 @@ export function apply(ctx) {
       clearTimeout(verifyTimer)
       groups.dispose()
       offClassicCards?.()
+      releaseReusableStyles()
     }
   }, 'ds-bot: surface')
 }
