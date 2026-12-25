@@ -50,6 +50,16 @@ test('the host user row and DS Bot\'s user bubble wear the same surface and Bot 
   assert.match(bundle, /:is\(\[class\*="_userRow"\],\.bt-uhost\) \[data-ref-chip="file"\]/)
 })
 
+// DSH's quote preview has a nowrap source and a max-width: min(80%, 300px) chip.
+// As a flex item in .bt-uhost its max-content width is the full excerpt, which
+// pushed the quote offscreen and left a blank bubble under the fold.
+test('the folded host bubble caps its body so a host quote preview stays in the message column', () => {
+  const rule = rulesWith(/(?<=[{;])max-width:100%;min-width:0\}/g).find(item => item.selector === '.bt-uhost>.bt-fold-body')
+  assert.ok(rule, 'the folded host bubble body must cap its width')
+  assert.equal(declared(rule.body, 'max-width'), '100%')
+  assert.equal(declared(rule.body, 'min-width'), '0')
+})
+
 test('ds-bot leaves the host bubble variables to the host and its skins', () => {
   assert.doesNotMatch(bundle, /--dsw-specific-bubble/)
   assert.doesNotMatch(bundle, /conversationTokens|installBubbleTokens/)

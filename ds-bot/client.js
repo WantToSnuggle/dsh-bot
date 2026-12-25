@@ -85987,6 +85987,11 @@ var USER_MESSAGE_CSS = `
    message width) through .bt-ustack, not the host's own cap. The fold control goes
    under the stack, at its right edge. */
 .bt-uhost{max-width:100%;min-width:0;display:flex;flex-direction:column;align-items:flex-end}
+/* The host's quote preview caps its inline-flex chip at min(80%, 300px) around a
+   nowrap source, while its max-content width stays the full excerpt. As a flex item
+   without a cap the fold body took that width, aligned the quote far left of the
+   column, and left a blank bubble under the fold. */
+.bt-uhost>.bt-fold-body{max-width:100%;min-width:0}
 .bt-uhost>.bt-fold{color:var(--bt-ink-3)}
 .bt-umention{display:inline-flex;align-items:center;gap:3px;vertical-align:-3px;max-width:100%;padding:0 1px;border:0;background:none;color:inherit;font:inherit;font-weight:600;line-height:inherit;cursor:pointer;border-radius:6px;white-space:nowrap}
 .bt-umention:hover{text-decoration:underline;text-underline-offset:2px}
