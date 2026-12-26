@@ -213,7 +213,7 @@ export function summaryAllowed({ summary, text, hasFiles = false, mentions = fal
   return true
 }
 
-export const FALLBACK_SUMMARY_MIN_CHARS = 800
+export const FALLBACK_SUMMARY_MIN_CHARS = 100
 export const FALLBACK_SUMMARY_MIN_LINES = 10
 export const FALLBACK_SUMMARY_MAX_CHARS = 240
 export const FALLBACK_SUMMARY_MAX_LINES = 3

@@ -82414,7 +82414,7 @@ function summaryAllowed({ summary, text, hasFiles = false, mentions = false }) {
   if (needsUserAttention(summary) || textNeedsUserAttention(text)) return false;
   return true;
 }
-var FALLBACK_SUMMARY_MIN_CHARS = 800;
+var FALLBACK_SUMMARY_MIN_CHARS = 100;
 var FALLBACK_SUMMARY_MIN_LINES = 10;
 var FALLBACK_SUMMARY_MAX_CHARS = 240;
 var FALLBACK_SUMMARY_MAX_LINES = 3;

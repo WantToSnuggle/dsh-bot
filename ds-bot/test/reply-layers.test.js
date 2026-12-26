@@ -319,35 +319,35 @@ const hasLoneSurrogate = (s) => {
 }
 
 test('fallbackReplySummary pins thresholds and extracts safe verbatim opening lines', () => {
-  assert.equal(FALLBACK_SUMMARY_MIN_CHARS, 800)
+  assert.equal(FALLBACK_SUMMARY_MIN_CHARS, 100)
   assert.equal(FALLBACK_SUMMARY_MIN_LINES, 10)
   assert.equal(FALLBACK_SUMMARY_MAX_CHARS, 240)
   assert.equal(FALLBACK_SUMMARY_MAX_LINES, 3)
 
   const phrase = '核对完成，数据正常，耗时 2 秒。'
-  const s800 = phrase.repeat(100).slice(0, 800)
-  const s801 = phrase.repeat(100).slice(0, 801)
-  assert.equal(Array.from(s800).length, 800)
-  assert.equal(fallbackReplySummary(s800), undefined)
-  const longSummary = fallbackReplySummary(s801)
+  const s100 = phrase.repeat(100).slice(0, 100)
+  const s101 = phrase.repeat(100).slice(0, 101)
+  assert.equal(Array.from(s100).length, 100)
+  assert.equal(fallbackReplySummary(s100), undefined)
+  const longSummary = fallbackReplySummary(s101)
   assert.equal(typeof longSummary, 'string')
   assert.ok(longSummary.length <= FALLBACK_SUMMARY_MAX_CHARS)
-  assert.ok(s801.startsWith(longSummary), 'summary is verbatim prefix of the original text')
-  assert.equal(summaryAllowed({ summary: longSummary, text: s801 }), true)
+  assert.ok(s101.startsWith(longSummary), 'summary is verbatim prefix of the original text')
+  assert.equal(summaryAllowed({ summary: longSummary, text: s101 }), true)
 
   // Line-count threshold: 10 non-empty lines stay full, 11 non-empty lines fold.
-  assert.equal(fallbackReplySummary(Array(10).fill('本项核对完成，结果正常。').join('\n')), undefined)
+  assert.equal(fallbackReplySummary(Array(10).fill('完成。').join('\n')), undefined)
   const tenLinesPlusLongFirst = Array.from({ length: 11 }, (_, i) => `第 ${i + 1} 项核对已完成。`).join('\n\n')
   const linesSummary = fallbackReplySummary(tenLinesPlusLongFirst)
   assert.equal(typeof linesSummary, 'string')
   assert.ok(linesSummary.split('\n').length <= FALLBACK_SUMMARY_MAX_LINES)
 
   // Leading @target survives and lead backfills when @target only appeared later.
-  const withAt = fallbackReplySummary(`@Writer 结论：全部核对通过。\n\n${s800}${phrase}`)
+  const withAt = fallbackReplySummary(`@Writer 结论：全部核对通过。\n\n${s100}${phrase}`)
   assert.ok(withAt.startsWith('@Writer '))
-  const withLead = fallbackReplySummary(`${s800}${phrase}`, { lead: '@Writer' })
+  const withLead = fallbackReplySummary(`${s100}${phrase}`, { lead: '@Writer' })
   assert.ok(withLead.startsWith('@Writer '))
-  const noDuplicate = fallbackReplySummary(`${s800}${phrase} @Writer 收。`, { lead: '@Writer' })
+  const noDuplicate = fallbackReplySummary(`${s100}${phrase} @Writer 收。`, { lead: '@Writer' })
   assert.ok(noDuplicate.includes('@Writer'))
 
   // Code fences never produce an unclosed fence summary.
@@ -675,18 +675,18 @@ test('host auto-layers untagged long Bot replies at ledger write while keeping t
   assert.ok(longSafe.startsWith(long.row.summary))
   assert.equal(long.record.summary, long.row.summary)
 
-  // Untagged >10 non-empty lines (under 800 chars) also auto-layers.
+  // Untagged >10 non-empty lines also auto-layers.
   const manyLines = Array.from({ length: 12 }, (_, i) => `第 ${i + 1} 项核对正常。`).join('\n')
   const ml = await rowFor(manyLines)
   assert.equal(ml.row.text, manyLines)
   assert.equal(typeof ml.row.summary, 'string')
 
-  // Short replies (<=800 chars and <=10 lines) and exact boundary stay full.
+  // Short replies (<=100 chars and <=10 lines) and exact boundary stay full.
   const short = await rowFor('核对完成，全部正常。')
   assert.equal(short.row.summary, undefined)
   assert.equal('summary' in short.record, false)
-  const exact800 = await rowFor(phrase.repeat(100).slice(0, 800))
-  assert.equal(exact800.row.summary, undefined)
+  const exact100 = await rowFor(phrase.repeat(100).slice(0, 100))
+  assert.equal(exact100.row.summary, undefined)
   const tenLines = await rowFor(Array(10).fill('本项核对完成。').join('\n'))
   assert.equal(tenLines.row.summary, undefined)
 
