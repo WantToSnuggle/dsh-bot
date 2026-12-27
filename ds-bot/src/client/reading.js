@@ -364,12 +364,14 @@ export function ReplyGuide({ box, active }) {
       flushOutlineRef.current = null
       return undefined
     }
-    let alive = true
-    let outlineFrame = 0
+    let disposed = false
+    let outlineFrame = null
+    let pending = false
     const syncOutline = () => {
-      if (outlineFrame) { cancelAnimationFrame(outlineFrame); outlineFrame = 0 }
+      pending = false
+      outlineFrame = null
       flushOutlineRef.current = null
-      if (!alive) return
+      if (disposed) return
       const headings = headingsIn(node)
       headingsRef.current = headings
       const nextOutline = outlineOf(headings)
@@ -379,18 +381,35 @@ export function ReplyGuide({ box, active }) {
         ? { current: nextCurrent, outline: nextOutline }
         : prev))
     }
+    const flushNow = () => {
+      if (outlineFrame !== null && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(outlineFrame)
+      outlineFrame = null
+      syncOutline()
+    }
+    const scheduleOutline = () => {
+      if (disposed || pending) return
+      pending = true
+      flushOutlineRef.current = flushNow
+      if (typeof requestAnimationFrame === 'function') {
+        outlineFrame = requestAnimationFrame(syncOutline)
+      } else {
+        queueMicrotask(syncOutline)
+      }
+    }
     const observer = new MutationObserver((records) => {
-      if (Array.isArray(records) && !records.some(r => r.type === 'childList' || r.target?.parentElement?.closest?.(HEADINGS))) return
-      flushOutlineRef.current = syncOutline
-      if (!outlineFrame) outlineFrame = requestAnimationFrame(syncOutline)
+      if (Array.isArray(records) && !records.some(r => r.type === 'childList' || r.target?.closest?.(HEADINGS) || r.target?.parentElement?.closest?.(HEADINGS))) return
+      scheduleOutline()
     })
     // Observe characterData so in-place streaming heading text updates never tail-drop,
     // while the callback filters out body-text characterData mutations in O(1).
     observer.observe(node, { childList: true, subtree: true, characterData: true })
+    syncOutline()
     return () => {
-      alive = false
+      disposed = true
+      pending = false
       flushOutlineRef.current = null
-      if (outlineFrame) cancelAnimationFrame(outlineFrame)
+      if (outlineFrame !== null && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(outlineFrame)
+      outlineFrame = null
       observer.disconnect()
     }
   }, [long, scroller, activePill])
