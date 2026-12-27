@@ -421,7 +421,7 @@ function checkComputerUse(app) {
     const { dirname, join } = require('node:path')
     ;(async () => {
       const pkgJson = appRequire.resolve('@deepseek-ai/dsh-cua-windows/package.json')
-      const pkgDir = dirname(pkgJson).replace(/[\\\\/]app\\.asar([\\\\/]|$)/u, '$1app.asar.unpacked$1')
+      const pkgDir = dirname(pkgJson).replace(/([\\\\/])app\\.asar(?=[\\\\/]|$)/u, '$1app.asar.unpacked')
       const binRoot = join(pkgDir, 'native', 'bin')
       assert.ok(existsSync(binRoot), 'missing dsh-cua-windows native/bin outside app.asar: ' + binRoot)
       const walk = (dir) => readdirSync(dir, { withFileTypes: true }).flatMap(entry => {

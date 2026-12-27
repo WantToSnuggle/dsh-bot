@@ -1809,9 +1809,17 @@ test('local ACP Bot: willInterruptAcp defers pending tool resolution past slow a
 
 test('local ACP Bot under a real PtcExecutor: a card answer folds by rootCallId into the suspended outer run_code call', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'dsb-acp-ptc-card-'))
-  t.after(() => rmSync(dir, { recursive: true, force: true }))
   const recordPath = join(dir, 'calls.jsonl')
   const ctx = new Context()
+  let adapter
+  t.after(async () => {
+    try {
+      await adapter?.dispose()
+      await ctx.fiber.dispose()
+    } finally {
+      rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
+    }
+  })
   // The real PTC executor chain: NodePtcRuntime needs fs/subprocess/sandbox/policy.
   const [
     { default: FsLocal },
@@ -1835,7 +1843,7 @@ test('local ACP Bot under a real PtcExecutor: a card answer folds by rootCallId 
   await ctx.plugin(SandboxPolicy, { mode: 'danger-full-access' })
   await ctx.plugin(NodePtcRuntime, { executionMode: 'persistent-in-memory', timeoutMs: 30_000 })
   provideWorkingDirectoryFixture(ctx, dir)
-  const adapter = makeAdapter(ctx, {}, {
+  adapter = makeAdapter(ctx, {}, {
     customAgents: () => [{ id: 'fake', name: 'Fake ACP', command: 'x', args: [] }],
     spawnEngine: (_kind, route, spec) => new AcpEngine(
       route,
@@ -1849,10 +1857,6 @@ test('local ACP Bot under a real PtcExecutor: a card answer folds by rootCallId 
   })
   ctx.llm.registerAdapter(['local-acp-fake'], adapter)
   await mountAgentLoopTestHarness(ctx)
-  t.after(async () => {
-    await adapter.dispose()
-    await ctx.fiber.dispose()
-  })
   const executions = []
   ctx.tools.register({
     name: 'ask_user',

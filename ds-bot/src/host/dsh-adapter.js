@@ -436,13 +436,24 @@ export function install(rt) {
 
   ctx.on('agent/inbox/claimed', ({ agent, message, turn }) => {
     const source = message?.source
-    if (!agent?.session || !Number.isInteger(turn)
-      || (source?.coordWorkId === undefined && !(source?.kind === 'user' && source.rpcId !== undefined))) return
+    if (!agent?.session || !Number.isInteger(turn)) return
+    const sid = agent.session.id
+    const isCoordWork = source?.coordWorkId !== undefined
+    const isBotOrRoom = typeof rt.isBotSession === 'function'
+      ? (rt.isBotSession(sid) || rt.roomOf?.(sid) !== undefined)
+      : (rt.roomOf?.(sid) !== undefined || rt.selfOf?.(sid) !== undefined)
+    const isUserInput = source?.kind === 'user' && source.rpcId !== undefined && isBotOrRoom
+    if (!isCoordWork && !isUserInput) return
     const batch = claimedInputs.get(agent.session)
     if (batch?.turn === turn) batch.messages.push(message)
     else claimedInputs.set(agent.session, { agent, turn, messages: [message] })
   })
   ctx.on('session/event', (session, event) => {
+    if (event?.type === 'step/start') {
+      const batch = claimedInputs.get(session)
+      if (batch !== undefined && batch.turn === event.data?.turn) claimedInputs.delete(session)
+      return
+    }
     if (event?.type !== 'turn/end') return
     const batch = claimedInputs.get(session)
     if (batch === undefined || batch.turn !== event.data?.turn) return
@@ -450,22 +461,25 @@ export function install(rt) {
     const reason = event.data.reason
     if (reason?.kind !== 'error') return
     const failure = turnFailure(reason.error)
-    // DSH returns unopened claims before publishing turn/end. Remove only inputs
-    // still pending, after Session publication releases its append guard.
+    // DSH returns unopened claims before publishing turn/end (only when step/start
+    // never opened). Remove only non-transient returned inputs still pending, after
+    // Session publication releases its append guard.
     queueMicrotask(() => {
       if (disposed || rt.readOnly?.() !== undefined) return
       for (const message of batch.messages) {
-        const roomInput = message.source.kind === 'user'
+        const isCoordWork = message.source?.coordWorkId !== undefined
+        const userInput = !isCoordWork && message.source?.kind === 'user'
         const active = activeClaims.get(session.id)
-        if (!roomInput && (!BLOCKING_CODES.has(failure.code) || !infoMatchesClaim(message.source, active)
+        if (!userInput && (!BLOCKING_CODES.has(failure.code) || !infoMatchesClaim(message.source, active)
           || !sourceClaimsDeliveryKey(message.source, active.deliveryKey))) continue
+        if (userInput && isTransientTurnFailure(failure)) continue
         try {
           if (!batch.agent.inbox.remove(message.id)) continue
         } catch (error) {
           rt.warn?.('ds-bot: failed to discard returned claim in %s: %s', session.id, error?.message ?? error)
           continue
         }
-        if (roomInput) continue
+        if (userInput) continue
         notifyTurnLifecycle({
           type: 'turn/failed', sessionId: session.id, turn: batch.turn, reasonKind: 'error',
           failure, toolCount: 0, hadUserMessage: false, verifiedConsumed: false,

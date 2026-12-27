@@ -228,9 +228,11 @@ describe('dsbot-engine UI static resource', () => {
         const launchUrl = entries.find(entry => entry.label === 'dsh web')?.url
         assert.ok(launchUrl, 'token provider must contribute a launch URL')
 
-        // 1. Unauthenticated / and /Index.html both return 401.
+        // 1. Unauthenticated /, /Index.html, trailing-slash HTML, and malformed percent-encoded paths all fail closed (401).
         assert.equal((await fetch(`${origin}/`)).status, 401)
         assert.equal((await fetch(`${origin}/Index.html`)).status, 401)
+        assert.equal((await fetch(`${origin}/index.html/`)).status, 401)
+        assert.equal((await fetch(`${origin}/%E0%A4%A`)).status, 401)
 
         // 2. Real launch token exchanges for HttpOnly cookie + 303 redirect to /.
         const exchange = await fetch(launchUrl, { redirect: 'manual' })

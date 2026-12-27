@@ -617,6 +617,12 @@ export function install(rt) {
   //    `translation`, `auto-review`, etc.) for a Private Bot or its descendant sessions send
   //    conversation content to a provider outside that Private Bot's authorized provider(s).
   const DSH_AUXILIARY_PURPOSES = new Set(['session-title', 'timeline-report', 'translation', 'auto-review'])
+  const isDeclaredAuxiliaryPurpose = (purpose) => {
+    if (DSH_AUXILIARY_PURPOSES.has(purpose)) return true
+    const aux = serviceOf(ctx, 'auxiliaryModel')
+    const tasks = typeof aux?.list === 'function' ? aux.list() : undefined
+    return Array.isArray(tasks) && tasks.some(task => task?.id === purpose)
+  }
   const providerPrefixOf = (ref) => {
     if (ref !== null && typeof ref === 'object' && typeof ref.provider === 'string') {
       const prefix = ref.provider.trim()
@@ -628,17 +634,25 @@ export function install(rt) {
     const prefix = ref.slice(0, slash).trim()
     return prefix === '' || prefix === 'local' || prefix === 'agent' ? undefined : prefix
   }
+  const hasConfiguredModelRef = (ref) => (
+    (typeof ref === 'string' && ref.trim() !== '')
+    || (ref !== null && typeof ref === 'object' && (
+      (typeof ref.provider === 'string' && ref.provider.trim() !== '')
+      || (typeof ref.model === 'string' && ref.model.trim() !== '')
+    ))
+  )
   const authorizedProvidersForPrivateSession = (sessionId) => {
     const providers = new Set()
+    if (typeof sessionId !== 'string' || sessionId === '') return providers
     let hasExplicitBotModel = false
+    let matchedLiveBot = false
     const addBotProviders = (bot) => {
       if (!bot || typeof bot !== 'object') return
+      matchedLiveBot = true
       for (const ref of [bot.model, bot.appliedModel, ...(Array.isArray(bot.fallbackModels) ? bot.fallbackModels : [])]) {
+        if (hasConfiguredModelRef(ref)) hasExplicitBotModel = true
         const prefix = providerPrefixOf(ref)
-        if (prefix !== undefined) {
-          providers.add(prefix)
-          hasExplicitBotModel = true
-        }
+        if (prefix !== undefined) providers.add(prefix)
       }
     }
     const sessions = serviceOf(ctx, 'sessions')
@@ -648,7 +662,12 @@ export function install(rt) {
     while (typeof cur === 'string' && cur !== '' && !seen.has(cur)) {
       seen.add(cur)
       const ownerId = rt.selfOf?.(cur)
-      if (ownerId !== undefined) addBotProviders(rt.state?.bots?.[ownerId])
+      if (ownerId !== undefined) {
+        const ownerBot = rt.state?.bots?.[ownerId]
+        if (ownerBot && (rt.isPrivate?.(ownerId) === true || ownerBot.private === true)) {
+          addBotProviders(ownerBot)
+        }
+      }
       for (const bot of Object.values(rt.state?.bots ?? {})) {
         if (bot?.private === true && botOwnsSession(bot, cur)) addBotProviders(bot)
       }
@@ -661,8 +680,12 @@ export function install(rt) {
       const parent = live?.header?.parentSession
       cur = typeof parent === 'string' && parent !== '' ? parent : undefined
     }
-    if (providers.size === 0 && !hasExplicitBotModel) {
-      const fallbackDefault = serviceOf(ctx, 'agentDefaultModel')?.get?.()?.provider
+    // Only a live Private Bot inheriting the host default model (no explicit model configured)
+    // may authorize the global default provider; archived or unresolved offline private sessions
+    // stay fail-closed (empty provider set).
+    if (matchedLiveBot && providers.size === 0 && !hasExplicitBotModel) {
+      const defaultSvc = serviceOf(ctx, 'agentDefaultModel')
+      const fallbackDefault = defaultSvc?.currentSelection?.()?.provider ?? defaultSvc?.get?.()?.provider
       if (typeof fallbackDefault === 'string' && fallbackDefault !== '') providers.add(fallbackDefault)
     }
     return providers
@@ -671,15 +694,16 @@ export function install(rt) {
     const purpose = typeof options?.purpose === 'string' ? options.purpose.trim() : ''
     if (purpose === '') return next()
     const sid = typeof options?.sessionId === 'string' ? options.sessionId : ''
-    const isDshAux = DSH_AUXILIARY_PURPOSES.has(purpose)
+    const isDshAux = isDeclaredAuxiliaryPurpose(purpose)
     if (sid === '' && !isDshAux) return next()
-    const privateHit = sid !== '' && isPrivateSession(sid, { failClosed: isDshAux })
+    const privateHit = isPrivateSession(sid, { failClosed: isDshAux })
     if (!privateHit) return next()
     const targetProvider = typeof options?.provider === 'string' ? options.provider.trim() : ''
     const allowed = authorizedProvidersForPrivateSession(sid)
-    const blocked = targetProvider === ''
-      ? isDshAux
-      : (allowed.size === 0 ? isDshAux : !allowed.has(targetProvider))
+    // Fail closed for any confirmed private session (including local-agent and offline/archived
+    // Private Bots whose authorized cloud provider set is empty) regardless of whether `purpose`
+    // is in the static DSH set or introduced by a newer auxiliary plugin.
+    const blocked = targetProvider === '' || !allowed.has(targetProvider)
     if (!blocked) return next()
     const error = Object.assign(
       new Error(`Blocked auxiliary LLM call (${purpose}) for private session "${sid}" to unauthorized provider "${targetProvider || 'unknown'}"`),

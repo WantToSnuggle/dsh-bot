@@ -1228,3 +1228,54 @@ test('script-schedules mutateStore aborts Windows busy retry cleanly and removes
     syncBuiltinESMExports()
   }
 })
+
+test('scheduled check script retries danger-full-access only when read-only hits sandbox-unavailable on a danger-full-access host, and stays fail-closed on workspace-write', async (t) => {
+  const seenModes = []
+  const fakeRuntime = {
+    programFormat: 'scoped-repl',
+    async run(spec) {
+      seenModes.push(spec.sandboxPolicy?.mode)
+      if (spec.sandboxPolicy?.mode === 'read-only') {
+        return { failure: { kind: 'sandbox-unavailable', message: 'sandbox mode "read-only" is requested but no sandbox backend is usable' } }
+      }
+      return { value: 'triggered-fallback', output: [] }
+    },
+  }
+
+  // 1. danger-full-access basePolicy: tries read-only first, then falls back once to danger-full-access.
+  const fullEnv = setupHost(t, { ptcRuntime: fakeRuntime })
+  const origGetFull = fullEnv.ctx.get
+  fullEnv.ctx.get = name => (name === 'sandboxPolicy' ? { resolve: () => ({ mode: 'danger-full-access', workspaceRoot: fullEnv.home }) } : origGetFull(name))
+  await fullEnv.rt.load()
+  const fullTool = fullEnv.rt.teamTools.find(d => d.name === 'schedule_script')
+  const fullAgent = fullEnv.agentsMap.get('m1')
+  const fullTask = await fullTool.execute({
+    action: 'create',
+    title: 'Full fallback check',
+    script: 'return "ok";',
+    when: { kind: 'every', minutes: 10 },
+  }, { agent: fullAgent })
+  const fullRun = await fullTool.execute({ action: 'run', id: fullTask.id, dry_run: true }, { agent: fullAgent })
+  assert.equal(fullRun.outcome, 'triggered')
+  assert.equal(fullRun.prompt, 'triggered-fallback')
+  assert.deepEqual(seenModes, ['read-only', 'danger-full-access'])
+
+  // 2. workspace-write basePolicy: tries read-only and stays strictly fail-closed (never retries danger-full-access).
+  seenModes.length = 0
+  const wsEnv = setupHost(t, { ptcRuntime: fakeRuntime })
+  const origGetWs = wsEnv.ctx.get
+  wsEnv.ctx.get = name => (name === 'sandboxPolicy' ? { resolve: () => ({ mode: 'workspace-write', workspaceRoot: wsEnv.home }) } : origGetWs(name))
+  await wsEnv.rt.load()
+  const wsTool = wsEnv.rt.teamTools.find(d => d.name === 'schedule_script')
+  const wsAgent = wsEnv.agentsMap.get('m1')
+  const wsTask = await wsTool.execute({
+    action: 'create',
+    title: 'Workspace-write fail closed',
+    script: 'return "ok";',
+    when: { kind: 'every', minutes: 10 },
+  }, { agent: wsAgent })
+  const wsRun = await wsTool.execute({ action: 'run', id: wsTask.id, dry_run: true }, { agent: wsAgent })
+  assert.equal(wsRun.outcome, 'error')
+  assert.match(wsRun.error, /no sandbox backend is usable/i)
+  assert.deepEqual(seenModes, ['read-only'])
+})

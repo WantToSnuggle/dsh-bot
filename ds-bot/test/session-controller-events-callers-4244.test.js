@@ -14,10 +14,18 @@ import { install as installResume } from '../src/host/resume.js'
 import { hasSessionEventsReader, readSessionEventsPage } from '../src/host/services.js'
 import { fakeAttachments, fakeContext } from './fake-ctx.js'
 
-function tempHome(t) {
-  const dir = mkdtempSync(join(tmpdir(), 'dsb-events-4244-'))
-  t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 5 }))
-  return dir
+function tempHome() {
+  return mkdtempSync(join(tmpdir(), 'dsb-events-4244-'))
+}
+
+function registerHomeCleanup(t, dir, dispose) {
+  t.after(async () => {
+    try {
+      await dispose()
+    } finally {
+      rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
+    }
+  })
 }
 
 // A sessionController with DSH master's API: events() only, no deprecated page().
@@ -86,14 +94,14 @@ test('changes.js reads a cold turn through sessionController.events()', async ()
 
 function partsRuntime(t, history, extra = {}) {
   const eventsCalls = []
-  const home = tempHome(t)
+  const home = tempHome()
   const ctx = fakeContext()
   const effects = []
   ctx.effect = (execute) => {
     const dispose = execute()
     if (typeof dispose === 'function') effects.push(dispose)
   }
-  t.after(async () => {
+  registerHomeCleanup(t, home, async () => {
     for (const dispose of effects.splice(0).reverse()) await dispose?.()
     await ctx.dispose()
   })
@@ -157,9 +165,9 @@ test('chat-index browse probes and history reads use sessionController.events()'
 
 function groupsRuntime(t, history) {
   const eventsCalls = []
-  const home = tempHome(t)
+  const home = tempHome()
   const ctx = fakeContext()
-  t.after(() => ctx.dispose())
+  registerHomeCleanup(t, home, () => ctx.dispose())
   const kept = []
   const warnings = []
   const bot = { id: 'b1', name: 'B1' }
@@ -204,9 +212,9 @@ test('groups.js backfill reads the room Session through sessionController.events
 
 function adapterRuntime(t, history) {
   const eventsCalls = []
-  const home = tempHome(t)
+  const home = tempHome()
   const ctx = fakeContext()
-  t.after(() => ctx.dispose())
+  registerHomeCleanup(t, home, () => ctx.dispose())
   const warnings = []
   const rt = {
     home,
@@ -235,9 +243,9 @@ test('dsh-adapter delivery status reads a cold Session through sessionController
 
 function usageRuntime(t, history) {
   const eventsCalls = []
-  const home = tempHome(t)
+  const home = tempHome()
   const ctx = fakeContext()
-  t.after(() => ctx.dispose())
+  registerHomeCleanup(t, home, () => ctx.dispose())
   const warnings = []
   const state = { bots: {}, rooms: {} }
   const projections = async () => ({ asOfSeq: 2 })
@@ -278,9 +286,9 @@ test('usage.js scans Sessions through sessionController.events()', async (t) => 
 
 function mobileRuntime(t, history) {
   const eventsCalls = []
-  const home = tempHome(t)
+  const home = tempHome()
   const ctx = fakeContext({ services: { attachments: fakeAttachments() } })
-  t.after(() => ctx.dispose())
+  registerHomeCleanup(t, home, () => ctx.dispose())
   const warnings = []
   const bot = { id: 'b1', name: 'B1', segments: [] }
   const rt = {

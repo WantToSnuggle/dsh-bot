@@ -50,6 +50,7 @@ async function startRealContract({ config = {}, services = {}, profileName = 'de
 
   const rt = createRuntime(root, {
     home,
+    browserExecutablePath: process.execPath,
     pluginFetch: async () => { throw new Error('offline in test') },
     ...config,
   })

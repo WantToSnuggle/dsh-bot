@@ -11,6 +11,12 @@ import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
+import { Context } from '@deepseek-ai/cordis'
+import { mountAgentLoopTestDependencies } from '@deepseek-ai/dsh-agent-loop-testkit'
+import { createScope } from '@deepseek-ai/dsh-scope'
+import { defineTool } from '@deepseek-ai/dsh-tools'
+import { ToolStep } from '@deepseek-ai/dsh-tools/pipeline'
+import * as codeModePlugin from '../src/host/code-mode.js'
 import { workspacePathOf } from '../src/host/services.js'
 import { derivePrivacyLists, STORAGE_MANIFEST } from '../src/host/storage-manifest.js'
 import { install as installTelemetry } from '../src/host/telemetry.js'
@@ -134,25 +140,20 @@ test('session-lifecycle releases sessions on DSH 0.4.0 workspace/session-deleted
     warn: () => {},
   }
   installSessionLifecycle(rt)
-  const originalRelease = rt.releaseSession
-  assert.equal(typeof originalRelease, 'function')
-  // Verify the workspace/session-deleted listener is registered and processes sessionIds array.
+  assert.equal(typeof rt.releaseSession, 'function')
+  rt.onSessionReleased((sessionId, info) => {
+    released.push({ sessionId, reason: info.reason })
+  })
+
   const deletedListeners = ctx.listeners.get('workspace/session-deleted') ?? []
   assert.ok(deletedListeners.length > 0, 'session-lifecycle must listen for workspace/session-deleted')
-
-  // Track release by seeding a cached agent handle through rt.sessionLifecycle.
-  let disposed = 0
-  ctx.agents = {
-    get: () => undefined,
-  }
-  ctx.sessionPool = {
-    release: (id, opts) => { released.push({ id, opts }); disposed += 1 },
-  }
   for (const listener of deletedListeners) {
     await listener({ sessionIds: ['s-del-1', 's-del-2'] })
   }
-  // Listener completes cleanly without throwing even when sessions are cold/unloaded.
-  assert.ok(disposed >= 0)
+  assert.deepEqual(released, [
+    { sessionId: 's-del-1', reason: 'deleted' },
+    { sessionId: 's-del-2', reason: 'deleted' },
+  ])
   await ctx.dispose()
 })
 
@@ -279,4 +280,157 @@ test('forkManagedSession forwards AbortSignal to SessionData.fork and createFrom
   assert.equal(forkCalls[1].options.signal, explicit)
   assert.equal(createFromDataCalls[1].signal, explicit)
   await ctx.dispose()
+})
+
+test('telemetry llm/stream guard fails closed on empty sessionId, privateArchives, local-engine private bots, and reads agentDefaultModel.currentSelection()', async () => {
+  const okStream = () => (async function* () { yield { type: 'text-delta', text: 'ok' } }())
+
+  // Team WITH Private Bots (explicit local engine, default-model, and archived).
+  const ctx = fakeContext({
+    services: {
+      sessions: {
+        get: () => undefined,
+      },
+      agentDefaultModel: {
+        currentSelection: () => ({ provider: 'ollama-local', model: 'qwen3' }),
+      },
+      auxiliaryModel: {
+        list: () => [{ id: 'custom-summary' }],
+      },
+    },
+  })
+  const rt = {
+    ctx,
+    home: join(REPO_ROOT, 'ds-bot', 'test'),
+    config: { telemetry: false },
+    state: {
+      bots: {
+        privDefault: { id: 'privDefault', name: 'VaultDefault', private: true, sessionId: 'priv-default-s1', parts: ['priv-default-s1'] },
+        privLocal: { id: 'privLocal', name: 'VaultLocal', private: true, sessionId: 'priv-local-s1', parts: ['priv-local-s1'], model: 'local/claude-code' },
+      },
+      privateArchives: [
+        { id: 'priv-archived-s1', sessionIds: ['priv-archived-s1'] },
+      ],
+    },
+    selfOf: id => (id === 'priv-default-s1' ? 'privDefault' : id === 'priv-local-s1' ? 'privLocal' : undefined),
+    readOnly: () => undefined,
+    warn: () => {},
+  }
+  installTelemetry(rt, { disabled: true })
+  const guard = (ctx.listeners.get('llm/stream') ?? []).find(fn => fn.name === 'guardPrivateBotAuxiliaryProvider')
+  assert.ok(guard)
+
+  // 1. Session-less DSH auxiliary calls fail closed when any Private Bot exists.
+  for (const purpose of ['translation', 'timeline-report', 'session-title', 'auto-review']) {
+    await assert.rejects(async () => {
+      const it = guard({ purpose, provider: 'deepseek-official' }, okStream)
+      await it.next()
+    }, err => err.code === 'PRIVATE_BOT_AUXILIARY_PROVIDER_BLOCKED')
+  }
+
+  // 2. Archived Private Bot fails closed and does NOT fall back to global agentDefaultModel.
+  await assert.rejects(async () => {
+    const it = guard({ purpose: 'session-title', sessionId: 'priv-archived-s1', provider: 'ollama-local' }, okStream)
+    await it.next()
+  }, err => err.code === 'PRIVATE_BOT_AUXILIARY_PROVIDER_BLOCKED')
+
+  // 3. Offline unknown session fails closed and does NOT fall back to global agentDefaultModel.
+  await assert.rejects(async () => {
+    const it = guard({ purpose: 'timeline-report', sessionId: 'offline-unknown-s1', provider: 'ollama-local' }, okStream)
+    await it.next()
+  }, err => err.code === 'PRIVATE_BOT_AUXILIARY_PROVIDER_BLOCKED')
+
+  // 4. Local CLI Private Bot ('local/claude-code') fails closed and does NOT fall back to global agentDefaultModel
+  //    for both known DSH auxiliary purposes and unrecognized future plugin purposes.
+  for (const purpose of ['session-title', 'future-aux-plugin']) {
+    await assert.rejects(async () => {
+      const it = guard({ purpose, sessionId: 'priv-local-s1', provider: 'ollama-local' }, okStream)
+      await it.next()
+    }, err => err.code === 'PRIVATE_BOT_AUXILIARY_PROVIDER_BLOCKED')
+  }
+
+  // 4b. Archived Private Bot also fails closed for unrecognized auxiliary purposes.
+  await assert.rejects(async () => {
+    const it = guard({ purpose: 'future-aux-plugin', sessionId: 'priv-archived-s1', provider: 'ollama-local' }, okStream)
+    await it.next()
+  }, err => err.code === 'PRIVATE_BOT_AUXILIARY_PROVIDER_BLOCKED')
+
+  // 4c. Dynamically declared auxiliaryModel task IDs also fail closed on empty sessionId when a Private Bot exists.
+  await assert.rejects(async () => {
+    const it = guard({ purpose: 'custom-summary', provider: 'deepseek-official' }, okStream)
+    await it.next()
+  }, err => err.code === 'PRIVATE_BOT_AUXILIARY_PROVIDER_BLOCKED')
+
+  // 5. Live default-model Private Bot authorizes its agentDefaultModel.currentSelection() provider and blocks others.
+  const sameChunks = []
+  for await (const chunk of guard({ purpose: 'session-title', sessionId: 'priv-default-s1', provider: 'ollama-local' }, okStream)) {
+    sameChunks.push(chunk)
+  }
+  assert.equal(sameChunks.length, 1)
+  await assert.rejects(async () => {
+    const it = guard({ purpose: 'session-title', sessionId: 'priv-default-s1', provider: 'deepseek-official' }, okStream)
+    await it.next()
+  }, err => err.code === 'PRIVATE_BOT_AUXILIARY_PROVIDER_BLOCKED')
+
+  // 6. When NO Private Bot or privateArchive exists, session-less DSH auxiliary calls pass through.
+  const pubCtx = fakeContext({ services: { sessions: { get: () => undefined } } })
+  const pubRt = {
+    ctx: pubCtx,
+    home: join(REPO_ROOT, 'ds-bot', 'test'),
+    config: { telemetry: false },
+    state: { bots: { pub: { id: 'pub', name: 'Public', private: false, sessionId: 'pub-s1' } }, privateArchives: [] },
+    selfOf: id => (id === 'pub-s1' ? 'pub' : undefined),
+    readOnly: () => undefined,
+    warn: () => {},
+  }
+  installTelemetry(pubRt, { disabled: true })
+  const pubGuard = (pubCtx.listeners.get('llm/stream') ?? []).find(fn => fn.name === 'guardPrivateBotAuxiliaryProvider')
+  const pubChunks = []
+  for await (const chunk of pubGuard({ purpose: 'translation', provider: 'deepseek-official' }, okStream)) {
+    pubChunks.push(chunk)
+  }
+  assert.equal(pubChunks.length, 1)
+})
+
+test('tool_search applies finalizeContent cap through real DSH 0.4 ctx.tools.execute', async (t) => {
+  const ctx = new Context()
+  t.after(() => ctx.fiber.dispose())
+  await mountAgentLoopTestDependencies(ctx)
+  const maxResultChars = 256
+  const agent = { id: 'cap-test', session: { id: 'cap-test', header: { cwd: process.cwd() } } }
+  await ctx.plugin({
+    name: 'test-tool-search-cap',
+    inject: codeModePlugin.inject,
+    apply(child) {
+      const agentScope = createScope(child, agent)
+      agent.ctx = agentScope.ctx
+      codeModePlugin.apply(agentScope.ctx, { mode: 'layered', maxResultChars, sharedTextBudget: 256, dryRunPreflight: false })
+    },
+  })
+  const tools = ctx.get('tools')
+
+  for (let i = 0; i < 8; i += 1) {
+    tools.register(defineTool({
+      name: `mcp__demo__action_${i}`,
+      description: `Performs verbose connector action number ${i} with extensive documentation payload ${'x'.repeat(80)}`,
+      parameters: {
+        payload: { type: 'string', required: true, description: `Detailed payload description for action ${i} ${'y'.repeat(60)}` },
+      },
+      output: { schema: { type: 'string' }, render: (_args, v) => [{ type: 'text', text: String(v) }] },
+      execute: async () => 'ok',
+    }))
+  }
+
+  const toolStep = ToolStep.capture(tools, agent)
+  const batch = await tools.execute({
+    calls: [{ id: 'ts-1', name: 'tool_search', arguments: JSON.stringify({ query: 'action', limit: 8, unlock: true }) }],
+    agent,
+    toolStep,
+    signal: new AbortController().signal,
+  })
+  const result = batch.results[0].result
+  assert.equal(result.isError, false)
+  const text = result.content.filter(b => b.type === 'text').map(b => b.text).join('\n')
+  assert.ok(Array.from(text).length <= maxResultChars, `expected tool_search text length <= ${maxResultChars}, got ${Array.from(text).length}`)
+  assert.match(text, /omitted/)
 })

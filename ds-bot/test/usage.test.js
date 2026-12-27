@@ -216,7 +216,7 @@ function start(home, { listedExtra, logsExtra, subagentsExtra, background = fals
   }
   let route
   ctx.connection.fetch.register = (options) => { route = options; return () => {} }
-  apply(ctx, { home })
+  apply(ctx, { home, browserExecutablePath: process.execPath })
   const call = async (endpoint, payload) => {
     const response = await route.fetch(new Request('http://localhost/api/bot', { method: 'POST', body: JSON.stringify({ endpoint, payload }) }))
     return response.json()

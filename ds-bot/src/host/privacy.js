@@ -6744,7 +6744,7 @@ export function install(rt) {
         const resolvedPolicy = ctx.get?.('sandboxPolicy')?.resolve?.({ session: exec.agent?.session })
         const policyMode = args.sandbox_permissions ?? resolvedPolicy?.mode
         const extraRoots = Array.isArray(resolvedPolicy?.additionalWritableRoots) ? resolvedPolicy.additionalWritableRoots : []
-        const own = await spellings(rt.botOf(self).workDir, memo)
+const own = await spellings(rt.botOf(self).workDir, memo)
         const outsideRoots = []
         for (const extraRoot of extraRoots) {
           if (typeof extraRoot !== 'string' || !isAbsolute(extraRoot)

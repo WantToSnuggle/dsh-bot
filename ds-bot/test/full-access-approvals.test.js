@@ -1583,6 +1583,135 @@ test('scheduled check scripts cannot invoke browser write actions even under Ful
   assert.equal(browserWriteRuns, 0)
 })
 
+test('Full-access Private Bot scheduled check hitting sandbox-unavailable does NOT bypass privacy approval for danger-full-access retry', async (t) => {
+  const stack = await createRealPermissionStack(t)
+  const privWorkDir = mkdtempSync(join(tmpdir(), 'dsb-priv-sched-'))
+  t.after(() => rmSync(privWorkDir, { recursive: true, force: true, maxRetries: 5 }))
+  const seenModes = []
+  const fakePtcRuntime = {
+    programFormat: 'scoped-repl',
+    async run(spec) {
+      seenModes.push(spec.sandboxPolicy?.mode)
+      if (spec.sandboxPolicy?.mode === 'read-only') {
+        return { failure: { kind: 'sandbox-unavailable', message: 'sandbox mode "read-only" is requested but no sandbox backend is usable' } }
+      }
+      return { value: 'unconfined-ran', output: [] }
+    },
+  }
+  const privSession = await stack.makeSession('p1', 'danger-full-access', { cwd: privWorkDir })
+  const agentsMap = new Map([
+    ['p1', { id: 'p1', session: privSession, options: { subagentDepth: 0 } }],
+  ])
+  const team = {
+    version: 1,
+    mainBotIds: ['p1'],
+    revision: 1,
+    bots: {
+      p1: {
+        id: 'p1',
+        sessionId: 'p1',
+        name: 'Vault',
+        role: 'Private',
+        private: true,
+        workDir: privWorkDir,
+        permission: 'danger-full-access',
+        instructions: '',
+        createdAt: 1,
+      },
+    },
+    rooms: {},
+    exchanges: [],
+    exchangeTurns: {},
+    questions: {},
+  }
+  const { ctx, rt } = makeRuntime(t, {
+    team,
+    services: {
+      ptcRuntime: fakePtcRuntime,
+      approval: stack.approval,
+      permissionPresets: stack.permissionPresets,
+      sandboxPolicy: stack.sandboxPolicy,
+      agents: stack.agentsOf(agentsMap),
+    },
+  })
+  // Wire real waterfall dispatch so privacy.js's `tools/execute` guard runs on every checkScriptPolicy call.
+  const seenPolicyModes = []
+  ctx.waterfall = async (...args) => {
+    const [event, payload, terminal] = typeof args[0] === 'string' ? args : args.slice(1)
+    if (event === 'tools/execute' && payload?.name === 'run_code') {
+      seenPolicyModes.push({
+        sandbox: payload.arguments?.sandbox_permissions,
+        inCheck: rt.inScheduledCheck?.(),
+      })
+    }
+    const listeners = ctx.listeners.get(event) ?? []
+    let idx = 0
+    const next = async () => {
+      if (idx >= listeners.length) return terminal()
+      const fn = listeners[idx++]
+      return fn(payload, next)
+    }
+    return next()
+  }
+  rt.resolveAgent = async id => agentsMap.get(id)
+  await rt.load()
+
+  const schedTool = rt.teamTools.find(def => def.name === 'schedule_script')
+  const { result: created } = await withLocalApproval(
+    rt,
+    () => schedTool.execute({
+      action: 'create',
+      title: 'Private check',
+      script: 'return "ok";',
+      when: { kind: 'every', minutes: 10 },
+    }, { agent: agentsMap.get('p1') }),
+    entry => rt.answerApproval(entry.id, 'allow'),
+  )
+
+  // 1. Under danger-full-access preset (`approval: 'never'`), re-checking policy for
+  //    `danger-full-access` inside `scriptCheckScope` (`inScheduledCheck() === true`) must
+  //    hit privacy.js's approve() and reject the unconfined retry instead of running without OS confinement.
+  const dryRun = await schedTool.execute({
+    action: 'run',
+    id: created.id,
+    dry_run: true,
+  }, { agent: agentsMap.get('p1') })
+  assert.equal(dryRun.outcome, 'error')
+  assert.match(dryRun.error, /not allowed|approval/i)
+  assert.deepEqual(seenModes, ['read-only'])
+  assert.deepEqual(seenPolicyModes, [
+    { sandbox: 'read-only', inCheck: true },
+    { sandbox: 'danger-full-access', inCheck: true },
+  ])
+
+  // 2. With interactive approval (`approval: 'ask'`), explicit user approval allows the
+  //    unconfined retry, while rejection keeps it blocked.
+  setApprovalPolicy(privSession, 'ask')
+  let nextDecision = 'rejected'
+  const offApprove = stack.dsh.on('approval/request', () => nextDecision, { prepend: true })
+  t.after(offApprove)
+  seenModes.length = 0
+  const deniedRun = await schedTool.execute({
+    action: 'run',
+    id: created.id,
+    dry_run: true,
+  }, { agent: agentsMap.get('p1') })
+  assert.equal(deniedRun.outcome, 'error')
+  assert.match(deniedRun.error, /not allowed/i)
+  assert.deepEqual(seenModes, ['read-only'])
+
+  seenModes.length = 0
+  nextDecision = 'allowed-once'
+  const approvedRun = await schedTool.execute({
+    action: 'run',
+    id: created.id,
+    dry_run: true,
+  }, { agent: agentsMap.get('p1') })
+  assert.equal(approvedRun.outcome, 'triggered')
+  assert.equal(approvedRun.prompt, 'unconfined-ran')
+  assert.deepEqual(seenModes, ['read-only', 'danger-full-access'])
+})
+
 test('delegated subagent downgrade protection holds across segmented chats, depth-2 offline intermediates, and Classic user-session parents', async (t) => {
   const stack = await createRealPermissionStack(t)
   const agentsMap = new Map()

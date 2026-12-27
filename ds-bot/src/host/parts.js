@@ -1069,8 +1069,11 @@ export function install(rt) {
     if (typeof engine.compactRange === 'function') {
       original.compactRange = engine.compactRange
       engine.compactRange = function compactRangeForBots(start, end, target, options, signal) {
-        if (isBotTarget(target) && options !== null && typeof options === 'object') {
-          return original.compactRange.call(this, start, end, target, { ...options, quoteTokens: 0 }, signal)
+        if (isBotTarget(target)) {
+          const merged = options !== null && typeof options === 'object'
+            ? { ...options, quoteTokens: 0 }
+            : { quoteTokens: 0 }
+          return original.compactRange.call(this, start, end, target, merged, signal)
         }
         return original.compactRange.call(this, start, end, target, options, signal)
       }
@@ -3086,7 +3089,8 @@ export function install(rt) {
             })
           } catch (idleErr) {
             if (idleAbort?.signal.aborted || idleErr?.code === 'busy' || idleErr?.code === 'cancelled'
-              || /busy|maintenance/i.test(String(idleErr?.message ?? ''))) {
+              || idleErr?.name === 'AbortError'
+              || /already has active work/i.test(String(idleErr?.message ?? ''))) {
               return undefined
             }
             throw idleErr
@@ -3759,11 +3763,14 @@ export function install(rt) {
     for (const message of [...messages].reverse()) {
       const key = transferKeyOf(message)
       const exchangeId = message.source?.exchangeId
-      const pending = [...agent.inbox.nextStep, ...agent.inbox.nextTurn]
+      const pending = [...(agent.inbox?.nextStep ?? []), ...(agent.inbox?.nextTurn ?? [])]
       if (pending.some(queued => (key !== undefined && transferKeyOf(queued) === key)
         || (message.source?.transferId === undefined && queued.source?.transferId === undefined
           && exchangeId !== undefined && queued.source?.exchangeId === exchangeId))) continue
-      agent.inbox.prepend(inboxTargetOf(message), message)
+      const target = inboxTargetOf(message)
+      if (typeof agent.inbox?.prepend === 'function') agent.inbox.prepend(target, message)
+      else if (typeof agent.inbox?.splice === 'function') agent.inbox.splice(target, 0, 0, [message])
+      else if (typeof agent.send === 'function') agent.send(message, target, false)
     }
   }
 

@@ -456,8 +456,9 @@ export function apply(ctx, config) {
   const resource = createUiResource({ distDir, uiPluginsResource })
   const auth = ({ url }) => {
     let path
-    try { path = decodeURIComponent(url.pathname).toLowerCase() } catch { return 'anonymous' }
-    return path === '/' || path === '/index.html' || ['.html', '.htm'].includes(extname(path))
+    try { path = decodeURIComponent(url.pathname).toLowerCase() } catch { return 'required' }
+    const trimmed = path.length > 1 ? path.replace(/\/+$/u, '') : path
+    return trimmed === '/' || trimmed === '/index.html' || ['.html', '.htm'].includes(extname(trimmed))
       ? 'required' : 'anonymous'
   }
   ctx.effect(() => ctx.webServer.registerFallback({ resource, auth }), 'dsbot-engine: ui dist fallback')

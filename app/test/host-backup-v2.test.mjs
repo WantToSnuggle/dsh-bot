@@ -49,7 +49,7 @@ test('backupLegacyStorageUnits skips v3 storage files and corrupt JSON without t
 })
 
 test('Desktop engine/cordis.patch.yml locks auxiliary-model, session-search-sqlite, and disables session-environment', () => {
-  const patch = readFileSync(new URL('../engine/cordis.patch.yml', import.meta.url), 'utf8')
+  const patch = readFileSync(new URL('../engine/cordis.patch.yml', import.meta.url), 'utf8').replaceAll('\r\n', '\n')
   assert.match(patch, /- id: auxiliary-model\n\s+config:\n\s+model: automatic\n\s+candidates: \[\]/)
   for (const slot of ['auxiliary-model-session-title', 'auxiliary-model-timeline-report', 'auxiliary-model-translation', 'auxiliary-model-auto-review']) {
     assert.match(patch, new RegExp(`- id: ${slot}\\n\\s+config:\\n\\s+model: primary`))
