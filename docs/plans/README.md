@@ -26,6 +26,10 @@
 | [额外工作文件夹](2026-11-10-extra-folders.md) | Bot 和群聊在工作文件夹之外再列几个文件夹；文件工具写那里由 DS Bot 自动批准，shell 命令仍问用户；群文件夹优先；隐私 Bot 只用自己的文件夹 |
 | [功能包](2026-11-21-feature-packs.md) | 团队库三档状态（常驻 / 清单 / 关）、按会话 `use_pack` / `drop_pack` 装卸与 `team-admin` 内置包 |
 | [Token 效率优化](2026-12-21-token-efficiency.md) | `feature-packs` Compaction-Window 冻结与目录预算、内置 Bot Browser 开放 `browser_exec` 与紧凑 ARIA 快照，以及上游 DSH `dsh-cua` 批处理/语义 Diff 提案 |
+| [ACP 权限桥接与 dsh-perm-gate YOLO 裁决调研](2026-12-27-acp-perm-gate-yolo-research.md) | 豆包/Trae 等 ACP 本地 Agent 的权限请求在 DS Bot 审批与 dsh-perm-gate 门禁之间的现状、YOLO 空口与可选接线方案（阶段 1 调研） |
+| [ACP 权限 YOLO 裁决安装、重启与回滚 Runbook](2026-12-27-acp-perm-gate-yolo-runbook.md) | 方案 C 的已装副本同步（perm-gate 服务与 DS Bot 最小补丁）、备份/回滚、安全重启与隔离 DSH_HOME 的 E2E 验证步骤（阶段 3） |
+| [ACP 权限 YOLO 裁决 E2E 证据](2026-12-27-acp-perm-gate-yolo-e2e-evidence.md) | 方案 C 在隔离 web bench 与真机的 E2E 结果、命令/输出/事件/回退与降级记录（阶段 3） |
+| [ACP 权限 YOLO 裁决最终交付报告](2026-12-27-acp-perm-gate-yolo-report.md) | 方案 C 最终报告：结论与效果、接入点与判定逻辑、安装配置与回退、测试与真机证据对照验收（done-when 1–5）、限制风险与观察项 O-1~O-5 |
 
 ### 2. Bot 对话、异步工作与协作
 

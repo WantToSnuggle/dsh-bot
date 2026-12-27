@@ -20,6 +20,7 @@ import { textOf } from '../text.js'
 import { httpStatusOfError, INPUT_CONTENT_BLOCKED, isLocalAgentInputBlockCode, isOutputConfigLimitMessage, isOverloadFailure, normalizeFailureCode } from '../overload.js'
 import { engineOf, cliMode, grokSocketIsolationAvailable, localTeamCall, MIN_GROK_SOCKET_VERSION, signInFor, sortEfforts, supportsSecretEnv } from './engines.js'
 import { PROBE_FORCE_KILL_AFTER_MS } from './discover.js'
+import { externalYoloEngineOf } from './external-yolo.js'
 import { LoopbackMcp, toolSignature } from './mcp.js'
 
 async function cleanupProbeDir(dir) {
@@ -1548,9 +1549,11 @@ export class LocalAgentAdapter extends LlmAdapter {
 
   // The approval tool reports its outcome through this in-process channel too:
   // under PTC the model-facing run_code text is a rendering (and may carry
-  // sandbox hints), never the structured value the decision belongs to.
+  // sandbox hints), never the structured value the decision belongs to. Both
+  // outcomes are kept: allow so a rendered result still answers allow-once,
+  // deny so an explicit refusal answers reject instead of degrading to a cancel.
   recordApprovalDecision(sessionId, callId, decision) {
-    if (sessionId === undefined || callId === undefined || decision !== 'allow') return
+    if (sessionId === undefined || callId === undefined || (decision !== 'allow' && decision !== 'deny')) return
     const sid = String(sessionId)
     let byCall = this.approvalDecisions.get(sid)
     if (byCall === undefined) this.approvalDecisions.set(sid, byCall = new Map())
@@ -3605,11 +3608,20 @@ export class LocalAgentAdapter extends LlmAdapter {
           yield* closeBlocks()
           live.state = 'suspended'
           this.flushContext(live)
+          const engine = externalYoloEngineOf(live.spec)
           // The CLI's own permission prompt, bridged as an approval tool call.
           const call = { name: APPROVE_TOOL, args: { action: event.action, ...(event.detail ? { detail: event.detail } : {}), ...(event.evidence ? { evidence: event.evidence } : {}) }, dshCallId: event.id }
           live.pending.set(event.id, {
             name: APPROVE_TOOL,
-            approvalEvidence: { kind: 'external-agent', cwd: event.cwd, action: call.args },
+            approvalEvidence: {
+              kind: 'external-agent',
+              cwd: event.cwd,
+              action: call.args,
+              // The engine route the prompt came from, so a gate can limit
+              // itself to the CLIs whose prompts it is meant to judge. Custom
+              // ACP entries have no built-in id; their executable names them.
+              ...(engine !== undefined ? { engine } : {}),
+            },
             // The Session may have turned read-only while this waited: a change it no longer allows is refused.
             // A refusal is null when the CLI lists no reject option; only undefined defers to the answer.
             resolve: (result) => {
@@ -5064,8 +5076,11 @@ function pickAllowOption(options, result, structuredDecision) {
   if (decision === undefined) {
     try { decision = JSON.parse(result.text ?? '')?.decision } catch { decision = undefined }
   }
-  if (decision !== 'allow') return null
-  return (options ?? []).find(entry => entry.kind === 'allow_once')?.optionId ?? null
+  if (decision === 'allow') return (options ?? []).find(entry => entry.kind === 'allow_once')?.optionId ?? null
+  // A structured denial (the tool said {"decision":"deny"}) is an explicit
+  // "no" for the CLI; free text, a parse failure or an error stays a cancel.
+  if (decision === 'deny') return optionOf(options, 'reject') ?? null
+  return null
 }
 
 // The agent's one-time option of a kind ('allow' or 'reject'), else any of it.

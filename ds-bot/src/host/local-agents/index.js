@@ -14,6 +14,7 @@ import { LocalAgentAdapter } from './adapter.js'
 import { AcpEngine } from './acp.js'
 import { CodexEngine } from './codex.js'
 import { ClaudeEngine } from './claude.js'
+import { externalYoloDecision } from './external-yolo.js'
 import { ACCOUNT_ADAPTERS, AccountManager, accountIdOf } from './accounts.js'
 import {
   ENGINES,
@@ -878,6 +879,14 @@ export function install(rt, {
       }
       const evidence = adapter.approvalEvidence(exec.agent.session.id, exec.callId)
         ?? (exec.rootCallId !== undefined ? adapter.approvalEvidence(exec.agent.session.id, exec.rootCallId) : undefined)
+      // In YOLO mode perm-gate judges the real external action behind the
+      // bridged approval prompt. `undefined` (another engine, plugin absent,
+      // preset not YOLO) keeps the ordinary requestActionApproval path below.
+      const yolo = await externalYoloDecision(rt, exec, args, evidence)
+      if (yolo !== undefined) {
+        adapter.recordApprovalDecision(exec.agent?.session?.id, exec.rootCallId ?? exec.callId, yolo.decision)
+        return JSON.stringify({ decision: yolo.decision })
+      }
       const outcome = await (rt.requestActionApproval
         ? rt.requestActionApproval(request, evidence, { allowFullAccess: true })
         : approval.request(request))
