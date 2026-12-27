@@ -10,10 +10,10 @@ import { isTransientTurnFailure, TERMINAL_WORK_STATUSES } from './coordination-d
 import { isContextOnlySource } from './context-messages.js'
 import { isSqliteBusyError, isWriteLeaseLossError, warnPersistenceError } from './errors.js'
 import { headOf, textOf } from './text.js'
-import { ensureSessionInboxFlushed, markSessionInboxDirty, serviceOf, unwrapService } from './services.js'
+import { ensureSessionInboxFlushed, hasSessionEventsReader, markSessionInboxDirty, readSessionEventsPage, serviceOf, unwrapService } from './services.js'
 import { isMissingSessionError, threadOfPart } from './threads.js'
 import { providerRetryAfterMsOf } from './overload.js'
-import { answerSender, BLOCKING_CODES } from './turns.js'
+import { answerSender, BLOCKING_CODES, turnFailure } from './turns.js'
 import { terminalWorkResultText } from './work-result.js'
 
 const isWakingPreStepMessage = (msg) => {
@@ -77,6 +77,7 @@ export function inspectDeliveryStatusFromEvents(events, query, options = {}) {
   let targetTurn = wantedTurn
   let currentTurn
   let currentTurnStartSeq
+  let stepStarted = false
   let currentAssistantTexts = []
   let currentToolCalls = 0
   let openTools = new Map()
@@ -198,6 +199,7 @@ export function inspectDeliveryStatusFromEvents(events, query, options = {}) {
     if (event.type === 'turn/start') {
       currentTurn = event.data?.turn
       currentTurnStartSeq = event.seq
+      stepStarted = false
       currentAssistantTexts = []
       currentToolCalls = 0
       openTools = new Map()
@@ -209,6 +211,7 @@ export function inspectDeliveryStatusFromEvents(events, query, options = {}) {
       continue
     }
 
+    if (event.type === 'step/start') stepStarted = true
     if (event.type === 'user/message') {
       if (event.surfaceOp === 'replace' || event.surfaceOp?.op === 'replace') continue
       const src = event.data?.source
@@ -245,6 +248,9 @@ export function inspectDeliveryStatusFromEvents(events, query, options = {}) {
     if (event.type === 'turn/end') {
       if (targetTurn !== undefined && currentTurn === targetTurn) {
         finalizeBoundTurn(event.data?.reason, event.seq)
+        if (state === 'claimed' && !stepStarted && !consumed && event.data?.reason?.kind === 'interrupted') {
+          boundTurnSummary.restorableClaim = true
+        }
       }
       currentTurn = undefined
     }
@@ -426,6 +432,48 @@ export function createPersistedSessionFileProbe(resolveRoots, { scan = scanPersi
 
 export function install(rt) {
   const { ctx } = rt
+  const claimedInputs = new WeakMap()
+
+  ctx.on('agent/inbox/claimed', ({ agent, message, turn }) => {
+    const source = message?.source
+    if (!agent?.session || !Number.isInteger(turn)
+      || (source?.coordWorkId === undefined && !(source?.kind === 'user' && source.rpcId !== undefined))) return
+    const batch = claimedInputs.get(agent.session)
+    if (batch?.turn === turn) batch.messages.push(message)
+    else claimedInputs.set(agent.session, { agent, turn, messages: [message] })
+  })
+  ctx.on('session/event', (session, event) => {
+    if (event?.type !== 'turn/end') return
+    const batch = claimedInputs.get(session)
+    if (batch === undefined || batch.turn !== event.data?.turn) return
+    claimedInputs.delete(session)
+    const reason = event.data.reason
+    if (reason?.kind !== 'error') return
+    const failure = turnFailure(reason.error)
+    // DSH returns unopened claims before publishing turn/end. Remove only inputs
+    // still pending, after Session publication releases its append guard.
+    queueMicrotask(() => {
+      if (disposed || rt.readOnly?.() !== undefined) return
+      for (const message of batch.messages) {
+        const roomInput = message.source.kind === 'user'
+        const active = activeClaims.get(session.id)
+        if (!roomInput && (!BLOCKING_CODES.has(failure.code) || !infoMatchesClaim(message.source, active)
+          || !sourceClaimsDeliveryKey(message.source, active.deliveryKey))) continue
+        try {
+          if (!batch.agent.inbox.remove(message.id)) continue
+        } catch (error) {
+          rt.warn?.('ds-bot: failed to discard returned claim in %s: %s', session.id, error?.message ?? error)
+          continue
+        }
+        if (roomInput) continue
+        notifyTurnLifecycle({
+          type: 'turn/failed', sessionId: session.id, turn: batch.turn, reasonKind: 'error',
+          failure, toolCount: 0, hadUserMessage: false, verifiedConsumed: false,
+          verifiedDeliveryKey: active.deliveryKey, verifiedWorkId: active.workId, verifiedThroughSeq: active.throughSeq,
+        })
+      }
+    })
+  })
 
   /** @type {Set<(event: any) => void>} */
   const workSettledListeners = new Set()
@@ -1307,15 +1355,9 @@ export function install(rt) {
   const dshCapabilities = (agent) => {
     const ctrlCaps = ctx.sessionController?.capabilities
     const agentCaps = agent?.capabilities
-    const query = ctx.get?.('sessionQuery')
     return Object.freeze({
       zeroWakeNote: Boolean(ctrlCaps?.zeroWakeNote || agentCaps?.zeroWakeNote || typeof agent?.appendNote === 'function'),
-      idempotency: Boolean(
-        ctrlCaps?.idempotency
-        || agentCaps?.idempotency
-        || typeof ctx.sessionController?.deliveryStatus === 'function'
-        || typeof query?.queryDeliveryStatus === 'function',
-      ),
+      idempotency: Boolean(ctrlCaps?.idempotency || agentCaps?.idempotency),
       beforePrompt: Boolean(ctrlCaps?.beforePrompt),
       beforeSend: Boolean(ctrlCaps?.beforeSend || agentCaps?.beforeSend),
       yieldTurn: Boolean(ctrlCaps?.yieldTurn || agentCaps?.yieldTurn),
@@ -5136,14 +5178,14 @@ export function install(rt) {
         obs?.[Symbol.dispose]?.()
       }
     }
-    if (typeof ctx.sessionController?.page === 'function') {
+    if (hasSessionEventsReader(ctx.sessionController)) {
       const pages = []
       let beforeSeq
       let truncated = false
       const effectiveSignal = signal ?? new AbortController().signal
       try {
         for (let i = 0; i < 20; i += 1) {
-          const page = await ctx.sessionController.page({
+          const page = await readSessionEventsPage(ctx.sessionController, {
             address: { kind: 'session', sessionId },
             ...(beforeSeq !== undefined ? { beforeSeq } : {}),
             maxMessages: 200,
@@ -7400,7 +7442,7 @@ export function install(rt) {
       }
     }
     if (typeof sessionQuery?.observeSession === 'function') return true
-    if (typeof ctx.sessionController?.page === 'function') return true
+    if (hasSessionEventsReader(ctx.sessionController)) return true
     return false
   }
 
@@ -12407,7 +12449,7 @@ export function install(rt) {
         return { status: 'error', error }
       }
     }
-    if (typeof ctx.sessionController?.page === 'function' && typeof rt.eventsBackwards === 'function') {
+    if (hasSessionEventsReader(ctx.sessionController) && typeof rt.eventsBackwards === 'function') {
       try {
         const collected = []
         const read = {}

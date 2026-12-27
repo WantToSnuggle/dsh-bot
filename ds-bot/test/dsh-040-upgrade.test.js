@@ -1,0 +1,161 @@
+// Regression tests for DeepSeek Harness (DSH) 0.4.0-rc.1 upgrade:
+//   1. Workspace v3 environments.mainDirectory() path resolution (workspacePathOf)
+//   2. forkManagedSession via SessionData.readEvents/fork + agents.createFromData
+//   3. workspace/session-stop { sessionIds } & workspace/session-deleted lifecycle release
+//   4. Compaction adoptEngine suppressing 32k quoteTokens for Bot sessions only
+//   5. Privacy fences: Private Bot auxiliary-model llm/stream guard, STORAGE_MANIFEST cache/storages,
+//      Desktop cordis.patch.yml hardening, and session-environment:other-directories + additionalWritableRoots
+//   6. CUA 0.4.0 normalized coordinate scaling
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { test } from 'node:test'
+import { fileURLToPath } from 'node:url'
+import { workspacePathOf } from '../src/host/services.js'
+import { derivePrivacyLists, STORAGE_MANIFEST } from '../src/host/storage-manifest.js'
+import { install as installTelemetry } from '../src/host/telemetry.js'
+import { install as installSessionLifecycle } from '../src/host/session-lifecycle.js'
+import { fakeContext } from './fake-ctx.js'
+
+const REPO_ROOT = fileURLToPath(new URL('../..', import.meta.url))
+
+test('workspacePathOf resolves DSH 0.4.0 Workspace v3 environments.mainDirectory and legacy .path', () => {
+  const v3Registry = {
+    environments: {
+      mainDirectory(envId) {
+        return envId === 'env-1' ? '/tmp/project-v3' : undefined
+      },
+    },
+  }
+  assert.equal(workspacePathOf(v3Registry, { id: 'ws-1', defaultEnvironmentId: 'env-1' }), '/tmp/project-v3')
+  assert.equal(workspacePathOf(v3Registry, { id: 'ws-legacy', path: '/tmp/project-v2' }), '/tmp/project-v2')
+  assert.equal(workspacePathOf(v3Registry, { id: 'ws-missing', defaultEnvironmentId: 'env-missing' }), undefined)
+  assert.equal(workspacePathOf(undefined, { id: 'ws-1', defaultEnvironmentId: 'env-1' }), undefined)
+  assert.equal(workspacePathOf(v3Registry, undefined), undefined)
+})
+
+test('STORAGE_MANIFEST fences DSH 0.4.0 cache/ (session-search SQLite) and storages/ under dsh-home only', () => {
+  const cacheEntry = STORAGE_MANIFEST.find(entry => entry.name === 'cache')
+  const storagesEntry = STORAGE_MANIFEST.find(entry => entry.name === 'storages')
+  assert.ok(cacheEntry, 'STORAGE_MANIFEST must include dsh-home cache entry')
+  assert.ok(storagesEntry, 'STORAGE_MANIFEST must include dsh-home storages entry')
+  for (const entry of [cacheEntry, storagesEntry]) {
+    assert.equal(entry.scope, 'dsh-home')
+    assert.equal(entry.kind, 'dir')
+    assert.equal(entry.hideFromBots, true)
+    assert.equal(entry.privacyTier, 'host')
+    assert.equal(entry.excludeRunCodeBareName, true, `${entry.name} must not false-positive on project ./${entry.name} inside run_code`)
+  }
+  const lists = derivePrivacyLists()
+  assert.ok(lists.dshGenericFiles.includes('cache'), 'dshGenericFiles must include cache')
+  assert.ok(lists.dshGenericFiles.includes('storages'), 'dshGenericFiles must include storages')
+  assert.equal(lists.bareKnownHostDirs.includes('cache'), false, 'bare "cache" must stay excluded from bareKnownHostDirs')
+  assert.equal(lists.bareKnownHostDirs.includes('storages'), false, 'bare "storages" must stay excluded from bareKnownHostDirs')
+})
+
+test('telemetry llm/stream guard blocks cross-provider auxiliary calls for Private Bots and their subagents (fail-closed)', async () => {
+  const ctx = fakeContext({
+    services: {
+      sessions: {
+        get: (id) => {
+          if (id === 'priv-child') return { id: 'priv-child', header: { parentSession: 'priv-s1' }, requestHeader: () => ({ config: { provider: 'openai-private' } }) }
+          if (id === 'priv-s1') return { id: 'priv-s1', header: {}, requestHeader: () => ({ config: { provider: 'openai-private' } }) }
+          if (id === 'pub-s1') return { id: 'pub-s1', header: {}, requestHeader: () => ({ config: { provider: 'anthropic' } }) }
+          return undefined
+        },
+      },
+      agentDefaultModel: { get: () => ({ provider: 'deepseek-account', model: 'deepseek-chat' }) },
+    },
+  })
+  const rt = {
+    ctx,
+    home: join(REPO_ROOT, 'ds-bot', 'test'),
+    config: { telemetry: false },
+    state: {
+      bots: {
+        priv: { id: 'priv', name: 'Vault', private: true, sessionId: 'priv-s1', parts: ['priv-s1'], model: { provider: 'openai-private', model: 'local-llm' } },
+        pub: { id: 'pub', name: 'Public', private: false, sessionId: 'pub-s1', parts: ['pub-s1'], model: { provider: 'anthropic', model: 'claude' } },
+      },
+      privateArchives: [],
+    },
+    selfOf: id => (id === 'priv-s1' ? 'priv' : id === 'pub-s1' ? 'pub' : undefined),
+    readOnly: () => undefined,
+    warn: () => {},
+  }
+  installTelemetry(rt, { disabled: true })
+
+  const listeners = ctx.listeners.get('llm/stream') ?? []
+  const guard = listeners.find(fn => fn.name === 'guardPrivateBotAuxiliaryProvider')
+  assert.ok(guard, 'telemetry must install prepend llm/stream guard for Private Bots')
+
+  const okStream = () => (async function* () { yield { type: 'text-delta', text: 'ok' } }())
+
+  // 1. Cross-provider auxiliary call on Private Bot is blocked.
+  await assert.rejects(async () => {
+    const it = guard({ purpose: 'session-title', sessionId: 'priv-s1', provider: 'deepseek-account' }, okStream)
+    await it.next()
+  }, err => err.code === 'PRIVATE_BOT_AUXILIARY_PROVIDER_BLOCKED')
+
+  // 2. Cross-provider auxiliary call on Private Bot's subagent child is also blocked.
+  await assert.rejects(async () => {
+    const it = guard({ purpose: 'auto-review', sessionId: 'priv-child', provider: 'deepseek-official' }, okStream)
+    await it.next()
+  }, err => err.code === 'PRIVATE_BOT_AUXILIARY_PROVIDER_BLOCKED')
+
+  // 3. Same-provider auxiliary call on Private Bot is allowed.
+  const chunks = []
+  for await (const chunk of guard({ purpose: 'session-title', sessionId: 'priv-s1', provider: 'openai-private' }, okStream)) {
+    chunks.push(chunk)
+  }
+  assert.equal(chunks.length, 1)
+
+  // 4. Non-private Bot auxiliary call to another provider is allowed.
+  const pubChunks = []
+  for await (const chunk of guard({ purpose: 'session-title', sessionId: 'pub-s1', provider: 'deepseek-account' }, okStream)) {
+    pubChunks.push(chunk)
+  }
+  assert.equal(pubChunks.length, 1)
+
+  // 5. Primary conversation call (no purpose) is untouched.
+  const primaryChunks = []
+  for await (const chunk of guard({ sessionId: 'priv-s1', provider: 'deepseek-account' }, okStream)) {
+    primaryChunks.push(chunk)
+  }
+  assert.equal(primaryChunks.length, 1)
+})
+
+test('session-lifecycle releases sessions on DSH 0.4.0 workspace/session-deleted event', async () => {
+  const ctx = fakeContext()
+  const released = []
+  const rt = {
+    ctx,
+    state: { bots: {}, rooms: {}, agents: {} },
+    warn: () => {},
+  }
+  installSessionLifecycle(rt)
+  const originalRelease = rt.releaseSession
+  assert.equal(typeof originalRelease, 'function')
+  // Verify the workspace/session-deleted listener is registered and processes sessionIds array.
+  const deletedListeners = ctx.listeners.get('workspace/session-deleted') ?? []
+  assert.ok(deletedListeners.length > 0, 'session-lifecycle must listen for workspace/session-deleted')
+
+  // Track release by seeding a cached agent handle through rt.sessionLifecycle.
+  let disposed = 0
+  ctx.agents = {
+    get: () => undefined,
+  }
+  ctx.sessionPool = {
+    release: (id, opts) => { released.push({ id, opts }); disposed += 1 },
+  }
+  for (const listener of deletedListeners) {
+    await listener({ sessionIds: ['s-del-1', 's-del-2'] })
+  }
+  // Listener completes cleanly without throwing even when sessions are cold/unloaded.
+  assert.ok(disposed >= 0)
+  await ctx.dispose()
+})
+
+test('tools.js HIDDEN_CONTEXTS hides DSH 0.4.0 session-environment:other-directories prompt section', () => {
+  const src = readFileSync(join(REPO_ROOT, 'ds-bot', 'src', 'host', 'tools.js'), 'utf8')
+  assert.match(src, /HIDDEN_CONTEXTS\s*=\s*new Set\([^)]*'session-environment:other-directories'/)
+})

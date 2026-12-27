@@ -15,6 +15,7 @@ import { fileURLToPath } from 'node:url'
 import { cleanText, dshVersion } from './diagnostics.js'
 import { replaceFile } from './files.js'
 import { redactDeep } from './secrets.js'
+import { serviceOf } from './services.js'
 
 export const DEFAULT_ENDPOINT = 'https://telemetry.dsbot.app/v1/collect'
 export const PRIVACY_POLICY_URL = 'https://dsbot.app/privacy'
@@ -458,7 +459,7 @@ export function install(rt) {
 
   const botOwnsSession = (bot, sessionId) => {
     if (!bot) return false
-    if (bot.id === sessionId || rt.chatOf?.(bot.id) === sessionId) return true
+    if (bot.id === sessionId || bot.sessionId === sessionId || rt.chatOf?.(bot.id) === sessionId) return true
     if (Array.isArray(bot.segments) && bot.segments.some(seg => seg?.sessionId === sessionId)) return true
     if (Array.isArray(bot.openParts) && bot.openParts.some(part => part?.sessionId === sessionId
       || (Array.isArray(part?.segments) && part.segments.some(seg => seg?.sessionId === sessionId)))) return true
@@ -525,7 +526,7 @@ export function install(rt) {
 
   const isDirectlyPublic = (sessionId) => {
     const owner = rt.selfOf?.(sessionId)
-    if (owner !== undefined && !rt.isPrivate?.(owner)) return true
+    if (owner !== undefined && !rt.isPrivate?.(owner) && rt.state?.bots?.[owner]?.private !== true) return true
     if (rt.roomOf?.(sessionId)) return true
     if (rt.agentOf?.(sessionId) !== undefined) return true
     for (const bot of Object.values(rt.state?.bots ?? {})) {
@@ -551,7 +552,7 @@ export function install(rt) {
     while (cur !== undefined && !seen.has(cur)) {
       seen.add(cur)
       if (isDirectlyPrivate(cur)) return true
-      const live = ctx.sessions?.get?.(cur)
+      const live = serviceOf(ctx, 'sessions')?.get?.(cur)
       if (live && isPrivateCwd(live.header?.cwd)) return true
       if (isDirectlyPublic(cur)) return false
       if (live) {
@@ -609,6 +610,83 @@ export function install(rt) {
       body: redactDeep(current.body, scrub),
     }
   })
+
+  // 3. DSH 0.4.0 auxiliary-model cross-provider exfiltration fence (protects BOTH Desktop
+  //    and DSH Web/Desktop plugin mode where DS Bot cannot override dsh-base's auxiliary-model
+  //    candidates): never let an auxiliary LLM call (`session-title`, `timeline-report`,
+  //    `translation`, `auto-review`, etc.) for a Private Bot or its descendant sessions send
+  //    conversation content to a provider outside that Private Bot's authorized provider(s).
+  const DSH_AUXILIARY_PURPOSES = new Set(['session-title', 'timeline-report', 'translation', 'auto-review'])
+  const providerPrefixOf = (ref) => {
+    if (ref !== null && typeof ref === 'object' && typeof ref.provider === 'string') {
+      const prefix = ref.provider.trim()
+      return prefix === '' || prefix === 'local' || prefix === 'agent' ? undefined : prefix
+    }
+    if (typeof ref !== 'string') return undefined
+    const slash = ref.indexOf('/')
+    if (slash <= 0) return undefined
+    const prefix = ref.slice(0, slash).trim()
+    return prefix === '' || prefix === 'local' || prefix === 'agent' ? undefined : prefix
+  }
+  const authorizedProvidersForPrivateSession = (sessionId) => {
+    const providers = new Set()
+    let hasExplicitBotModel = false
+    const addBotProviders = (bot) => {
+      if (!bot || typeof bot !== 'object') return
+      for (const ref of [bot.model, bot.appliedModel, ...(Array.isArray(bot.fallbackModels) ? bot.fallbackModels : [])]) {
+        const prefix = providerPrefixOf(ref)
+        if (prefix !== undefined) {
+          providers.add(prefix)
+          hasExplicitBotModel = true
+        }
+      }
+    }
+    const sessions = serviceOf(ctx, 'sessions')
+    const agents = serviceOf(ctx, 'agents')
+    const seen = new Set()
+    let cur = sessionId
+    while (typeof cur === 'string' && cur !== '' && !seen.has(cur)) {
+      seen.add(cur)
+      const ownerId = rt.selfOf?.(cur)
+      if (ownerId !== undefined) addBotProviders(rt.state?.bots?.[ownerId])
+      for (const bot of Object.values(rt.state?.bots ?? {})) {
+        if (bot?.private === true && botOwnsSession(bot, cur)) addBotProviders(bot)
+      }
+      const live = sessions?.get?.(cur)
+      const routedProvider = live?.requestHeader?.()?.config?.provider
+      if (typeof routedProvider === 'string' && routedProvider !== '') providers.add(routedProvider)
+      const liveAgent = agents?.get?.(cur)
+      const selectedProvider = liveAgent?.model?.current?.()?.provider
+      if (typeof selectedProvider === 'string' && selectedProvider !== '') providers.add(selectedProvider)
+      const parent = live?.header?.parentSession
+      cur = typeof parent === 'string' && parent !== '' ? parent : undefined
+    }
+    if (providers.size === 0 && !hasExplicitBotModel) {
+      const fallbackDefault = serviceOf(ctx, 'agentDefaultModel')?.get?.()?.provider
+      if (typeof fallbackDefault === 'string' && fallbackDefault !== '') providers.add(fallbackDefault)
+    }
+    return providers
+  }
+  ctx.on?.('llm/stream', function guardPrivateBotAuxiliaryProvider(options, next) {
+    const purpose = typeof options?.purpose === 'string' ? options.purpose.trim() : ''
+    if (purpose === '') return next()
+    const sid = typeof options?.sessionId === 'string' ? options.sessionId : ''
+    const isDshAux = DSH_AUXILIARY_PURPOSES.has(purpose)
+    if (sid === '' && !isDshAux) return next()
+    const privateHit = sid !== '' && isPrivateSession(sid, { failClosed: isDshAux })
+    if (!privateHit) return next()
+    const targetProvider = typeof options?.provider === 'string' ? options.provider.trim() : ''
+    const allowed = authorizedProvidersForPrivateSession(sid)
+    const blocked = targetProvider === ''
+      ? isDshAux
+      : (allowed.size === 0 ? isDshAux : !allowed.has(targetProvider))
+    if (!blocked) return next()
+    const error = Object.assign(
+      new Error(`Blocked auxiliary LLM call (${purpose}) for private session "${sid}" to unauthorized provider "${targetProvider || 'unknown'}"`),
+      { code: 'PRIVATE_BOT_AUXILIARY_PROVIDER_BLOCKED', sessionId: sid, purpose, provider: targetProvider },
+    )
+    return (async function* () { throw error }())
+  }, { prepend: true })
 
   const detectSurface = () => {
     if (process.env.DS_BOT_APP === '1') return 'desktop'

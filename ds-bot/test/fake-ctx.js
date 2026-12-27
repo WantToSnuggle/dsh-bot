@@ -105,7 +105,8 @@ export function fakeContext({ services = {} } = {}) {
     reflect: { get: name => ctx.get(name) },
     on(name, listener, options) {
       calls.push(`on ${name}${options?.prepend ? ' (prepend)' : ''}`)
-      listeners.set(name, [...(listeners.get(name) ?? []), listener])
+      const prev = listeners.get(name) ?? []
+      listeners.set(name, options?.prepend ? [listener, ...prev] : [...prev, listener])
       return () => {}
     },
     // Calls the plain listeners of an event; middleware (with `next`) is not run.
