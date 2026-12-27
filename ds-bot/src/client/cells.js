@@ -197,11 +197,18 @@ function FoldCodeCopy({ code, actions }) {
 // given to the host's Markdown — its block would carry a copy bound to the
 // part shown — so DS Bot draws the part itself, with a copy bound to the
 // whole block. `body` renders the markdown before the block.
-const foldArea = (body, code, codeHead, actions) => (code === undefined ? body
-  : h('div', { className: 'bt-fold-code' },
-    body,
-    h('pre', { className: 'bt-fold-pre' }, h('code', null, codeHead)),
-    h(FoldCodeCopy, { code, actions })))
+const foldArea = (body, code, codeHead, actions, uiPlaceholder) => {
+  if (code !== undefined) {
+    return h('div', { className: 'bt-fold-code' },
+      body,
+      h('pre', { className: 'bt-fold-pre' }, h('code', null, codeHead)),
+      h(FoldCodeCopy, { code, actions }))
+  }
+  if (uiPlaceholder !== undefined && body === null) {
+    return h('div', { className: 'bt-fold-note' }, uiPlaceholder.title || t('Interactive view'))
+  }
+  return body
+}
 
 const sameBubble = (a, b) => a.text === b.text
   && a.summary === b.summary
@@ -241,7 +248,7 @@ const Bubble = memo(function Bubble({ text, summary, index, first = true, last =
   }, [text, summary])
   const collapsed = layered && !detailOpen
   const displayText = collapsed ? summary.trim() : text
-  const { shown, folded, control, code, codeHead, shownMentionRefs } = useFold(displayText, {
+  const { shown, folded, fade = true, uiPlaceholder, control, code, codeHead, shownMentionRefs } = useFold(displayText, {
     limit: collapsed || layered ? FOLD_HUGE : fold,
     whole: collapsed ? undefined : whole,
     live,
@@ -309,7 +316,7 @@ const Bubble = memo(function Bubble({ text, summary, index, first = true, last =
     if (!noHover()) return
     setToolsOpen(value => !value)
   }
-  const area = foldArea(body, code, codeHead, actions)
+  const area = foldArea(body, code, codeHead, actions, uiPlaceholder)
   const layerToggle = layered && near
     ? h('span', { className: 'bt-fold bt-layer' },
       h('button', {
@@ -343,7 +350,7 @@ const Bubble = memo(function Bubble({ text, summary, index, first = true, last =
         'data-text-interaction-source': textInteractionSource ? '' : undefined,
         style: lazy ? { height: size.height, width: size.width } : undefined,
       },
-        near ? (control ? h('div', { className: 'bt-fold-body' }, area) : area) : null,
+        near ? (control && fade ? h('div', { className: 'bt-fold-body' }, area) : area) : null,
         near ? control : null,
         layerToggle),
       near ? h(ReplyGuide, { box: bubble, active: !live && !collapsed && !folded }) : null,
@@ -581,13 +588,11 @@ function useDisclosureBox(viewKey, contentDep) {
 export function ThinkingRow({ text, live, at, ms, viewKey, textInteractionSource }) {
   const { box, open, fade, measure, toggle } = useDisclosureBox(viewKey, text)
   const title = live ? t('Thinking') : t('Thought it through')
-  const preview = useMemo(() => (open ? '' : thinkingPreviewLine(text)), [open, text])
   const safeText = typeof text === 'string' ? text : ''
   return h('details', { className: 'bt-think', open, onToggle: toggle },
     h('summary', null, title,
       live && at !== undefined ? h(Elapsed, { at, className: 'bt-think-time' }) : null,
-      !live && ms !== undefined ? h('span', { className: 'bt-think-time' }, `· ${elapsedLabel(Math.max(1000, ms))}`) : null,
-      !open && preview !== '' ? h('span', { className: 'bt-think-preview', title: preview }, preview) : null),
+      !live && ms !== undefined ? h('span', { className: 'bt-think-time' }, `· ${elapsedLabel(Math.max(1000, ms))}`) : null),
     h('div', { ref: box, className: 'bt-think-text', role: 'region', 'aria-label': title, tabIndex: 0, 'data-fade': fade, 'data-text-interaction-source': textInteractionSource && !live ? '' : undefined, onScroll: measure },
       open && safeText !== '' ? h(MarkdownText, { text: safeText, streaming: live, labels: mdLabels(), variant: 'compact' }) : null))
 }
@@ -1328,9 +1333,11 @@ function EarlierUser({ row, sessionId, roster, actions, renderUserAttachments, r
   const fullSecrets = useMemo(() => detectSecrets(fullText), [fullText])
   // Disable markdown code-fence folding whenever credentials are present or the own-window
   // user renderer handles the bubble, so folded fenced code can never bypass masking.
-  const { shown, folded, control, code, codeHead, shownMentionRefs } = useFold(fullText, {
+  const { shown, folded, fade = true, uiPlaceholder, control, code, codeHead, shownMentionRefs } = useFold(fullText, {
     markdown: customRender === null && fullSecrets.length === 0,
     mentionRefs: row.mentionRefs,
+    // Desktop's UserMessageText only recognizes column-0 blockquotes (`^>`).
+    compactQuotes: customRender !== null ? 'column0' : false,
   })
   const [revealedSecrets, setRevealedSecrets] = useState(() => new Set())
   useEffect(() => {
@@ -1372,9 +1379,9 @@ function EarlierUser({ row, sessionId, roster, actions, renderUserAttachments, r
           actions.openSession(target)
         } }, h(MarkdownText, { text: linkMentions(shown, roster.bots, undefined, row.time, shownMentionRefs), labels: mdLabels(), variant: 'compact' })))
     : null
-  const area = foldArea(body, code, codeHead, actions)
+  const area = foldArea(body, code, codeHead, actions, uiPlaceholder)
   const attachments = hasRich ? renderUserAttachments(row) : null
-  const showBubble = Boolean(hasBody || code !== undefined || (!hasRich && (row.images || fileNames)))
+  const showBubble = Boolean(hasBody || code !== undefined || uiPlaceholder !== undefined || (!hasRich && (row.images || fileNames)))
   const size = useMemo(() => (lazy ? estimateBubbleSize(shown, { folded }) : null), [lazy, shown, folded])
   useLayoutEffect(() => {
     rememberLazyText(bubbleRef.current, fullText)
@@ -1391,7 +1398,7 @@ function EarlierUser({ row, sessionId, roster, actions, renderUserAttachments, r
       'data-text-interaction-source': hasBody || code !== undefined ? '' : undefined,
       style: lazy ? { height: size.height, width: size.width } : undefined,
     },
-      near ? (control ? h('div', { className: 'bt-fold-body' }, area) : area) : null,
+      near ? (control && fade ? h('div', { className: 'bt-fold-body' }, area) : area) : null,
       near ? control : null,
       near && !hasRich && row.images ? h('span', { className: 'bt-uimages', 'data-text-interaction-exclude': '' }, row.images === 1 ? t('1 image') : t('{count} images', { count: row.images })) : null,
       near && fileNames ? h('span', { className: 'bt-uimages', 'data-text-interaction-exclude': '' }, fileNames) : null) : null,
