@@ -1038,6 +1038,10 @@ export function install(rt) {
   async function forkManagedSession(request = {}) {
     assertActiveContext()
     const { sessionId: fromSessionId, atSeq, allowMigration } = request
+    // Match DSH's native SessionController.fork lifetime cancellation on the
+    // data-fork/create path; explicit request signals still take precedence.
+    const signal = request.signal ?? service('sessionController')?.lifetime?.signal
+    const signalOption = signal === undefined ? {} : { signal }
     const agents = ownerAgents()
     const supportsDataFork = typeof agents?.createFromData === 'function'
     const buildForkSeed = supportsDataFork ? undefined : await loadBuildForkSeed()
@@ -1096,6 +1100,7 @@ export function install(rt) {
         const recordedSelection = recordedModelSelection(undefined, storedEvents.slice(0, boundary + 1))
         const childData = await source.data.fork(childId, {
           at: boundary,
+          ...signalOption,
           meta: {
             ...(source.header?.cwd !== undefined ? { cwd: source.header.cwd } : {}),
             ...(composition.agentPreset !== undefined ? { agentPreset: composition.agentPreset } : {}),
@@ -1104,6 +1109,7 @@ export function install(rt) {
         handle = await runWithoutInitiator(agents, () => agents.createFromData(childData, {
           agentOptions: agentOptions(recordedSelection),
           setup: composition.setup,
+          ...signalOption,
         }))
       } else {
         const seedFn = buildForkSeed ?? await loadBuildForkSeed()
@@ -1121,11 +1127,12 @@ export function install(rt) {
               isSeeded: true,
               ...(composition.agentPreset !== undefined ? { agentPreset: composition.agentPreset } : {}),
             },
-            { seed, inheritedEventCount: boundary + 1 },
+            { seed, inheritedEventCount: boundary + 1, ...signalOption },
           )
           handle = await runWithoutInitiator(agents, () => agents.createFromData(childData, {
             agentOptions: agentOptions(recordedSelection),
             setup: composition.setup,
+            ...signalOption,
           }))
         } else {
           handle = await runWithoutInitiator(agents, () => agents.create({
@@ -1139,6 +1146,7 @@ export function install(rt) {
             },
             agentOptions: agentOptions(recordedSelection),
             setup: composition.setup,
+            ...signalOption,
           }))
         }
       }
@@ -1457,18 +1465,19 @@ export function install(rt) {
     }
   }, { includeActiveOwnerOnArchive: true, notifyOnRetroactiveFlush: true })
 
-  // DSH 0.4.0 permanent deletion (`workspaceRegistry.deleteSession`) dispatches
-  // `workspace/session-stop` `{ sessionIds }` and awaits listeners releasing live
-  // AgentHandles before taking deletion reservations. Release every owned handle
-  // that is not an active current Bot/Room chat (i.e. Classic sessions, retired
-  // parts, or tasks) so deletions never stall on `WorkspaceSessionReleaseTimeoutError`.
+  // DSH 0.4.0 dispatches `workspace/session-stop` `{ sessionIds }` for both
+  // archival with `stopActivity` and permanent deletion. Keep a currently archived
+  // Bot/Room chat's handle alive so the archive follow-up can unarchive it without
+  // a cold resume; every non-archived stop (permanent deletion, including current
+  // Bot/Room chats) releases its owned handle so deletion never times out.
   ctx.on?.('workspace/session-stop', async ({ sessionIds, sessionId } = {}) => {
     if (stopped) return
     const ids = Array.isArray(sessionIds) ? sessionIds : (typeof sessionId === 'string' && sessionId !== '' ? [sessionId] : [])
     const tasks = []
     for (const id of ids) {
       if (typeof id !== 'string' || id === '') continue
-      if (rt.isBotSession?.(id) === true || rt.roomOwners?.has?.(id) === true) continue
+      const current = rt.isBotSession?.(id) === true || rt.roomOwners?.has?.(id) === true
+      if (current && isArchivedSession(id)) continue
       const handle = owned.get(id)
       if (handle === undefined) continue
       tasks.push((async () => {

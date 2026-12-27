@@ -220,6 +220,30 @@ test('use_pack tools report empty packs, always-on entries, failures and known c
   assert.match(await tool('use_pack').execute({ name: 'echo' }, {}), /Only Bots/)
 })
 
+test('use_pack reports Code Mode delta from DSH 0.4 tools.getAll entries', async t => {
+  const env = await setup()
+  t.after(() => env.dispose())
+  const { rt, mounts, skills } = env
+  const agent = testAgent('chief', mounts, skills)
+  agent.ctx.tools = {
+    getAll: () => [
+      { name: 'mcp__echo__ping', description: 'Ping', parameters: { type: 'object' } },
+      { name: 'other' },
+    ],
+  }
+  rt.resolveAgent = async () => agent
+  await created(env)({ agent })
+  await rt.capabilitySave(mcp('echo'), { ui: true })
+  await rt.changeCapabilityAttachment('attach', { name: 'echo', mode: 'catalog' }, 'chief')
+  let seen
+  rt.codeModeDeltaFor = (sessionId, schemas) => {
+    seen = { sessionId, names: schemas.map(schema => schema.name) }
+    return 'Code Mode delta: mcp__echo__ping'
+  }
+  assert.equal(await rt.usePack('chief', 'echo'), 'echo: ready\n\nCode Mode delta: mcp__echo__ping')
+  assert.deepEqual(seen, { sessionId: 'chief', names: ['mcp__echo__ping'] })
+})
+
 test('use_pack returns approval, mount error and bounded timeout statuses', async t => {
   const env = await setup()
   t.after(() => env.dispose())

@@ -9,6 +9,7 @@ import { createMcpClientLoader } from './mcp-client-loader.js'
 import { own } from './store.js'
 import { estimateTokens } from './text.js'
 import { activeTasksOf, isMissingSessionError } from './threads.js'
+import { toolSchemasOf } from './tools.js'
 
 const NAME = /^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/
 const SECRET_REFERENCE = /\$\{DSH_SECRET_([A-Z][A-Z0-9_]*)\}|\$DSH_SECRET_([A-Z][A-Z0-9_]*)/g
@@ -2887,7 +2888,10 @@ export function install(rt) {
     }).join('\n') || `${name}: ready (empty pack)`
     if (typeof rt.codeModeDeltaFor === 'function') {
       const prefixes = [...leaves].map(child => `mcp__${child}__`)
-      const allSchemas = agent.ctx?.tools?.schemas?.(agent) ?? []
+      // DSH 0.4 removed `tools.schemas()`; `toolSchemasOf` enumerates through
+      // `getAll()`/`definitions()` while still accepting schemas-only test hosts.
+      const toolCtx = agent.ctx?.tools !== undefined ? agent.ctx : ctx
+      const allSchemas = toolSchemasOf(toolCtx, agent) ?? []
       const mountedSchemas = allSchemas.filter(schema => prefixes.some(prefix => schema.name.startsWith(prefix)))
       const delta = rt.codeModeDeltaFor(sessionId, mountedSchemas)
       if (delta) return `${summary}\n\n${delta}`

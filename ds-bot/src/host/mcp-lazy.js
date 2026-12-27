@@ -612,7 +612,12 @@ export function install(rt) {
 
   const resolveExecutableMcpTool = (targetName, exec) => {
     if (!isMcpToolName(targetName)) return undefined
-    if (typeof ctx.tools?.executable === 'function') {
+    // DSH 0.4 removed `tools.executable`. A hybrid 0.4 execution host may still
+    // expose a legacy wrapper, so only use the DSH 0.2.2 `executable` admission
+    // path when no modern registry API is present; otherwise a legacy lookup
+    // error must not short-circuit the modern `toolStep`/`get` path below.
+    const modernRegistry = typeof ctx.tools?.getAll === 'function' || typeof ctx.tools?.getRegistration === 'function'
+    if (!modernRegistry && typeof ctx.tools?.executable === 'function') {
       const setEntry = exec?.toolSet && typeof exec.toolSet === 'object'
         ? foldedMcpByToolSet.get(exec.toolSet)
         : undefined

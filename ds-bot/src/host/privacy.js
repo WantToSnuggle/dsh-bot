@@ -6736,28 +6736,41 @@ export function install(rt) {
         },
       })
       // DSH 0.4.0 `session-environment` (in DSH plugin mode) or deployment config can
-      // grant `additionalWritableRoots` outside a Private Bot's own folder. Gate shell
-      // execution when the resolved sandbox exposes writable roots outside `workDir`.
+      // grant `additionalWritableRoots` outside a Private Bot's own folder. Use the
+      // same folder-fence, extra-root and danger-full-access conditions as `run_code`
+      // so a Private Bot shell cannot escape its fence under a policy where code
+      // execution would still ask for approval.
       if (isPrivate(self)) {
         const resolvedPolicy = ctx.get?.('sandboxPolicy')?.resolve?.({ session: exec.agent?.session })
+        const policyMode = args.sandbox_permissions ?? resolvedPolicy?.mode
         const extraRoots = Array.isArray(resolvedPolicy?.additionalWritableRoots) ? resolvedPolicy.additionalWritableRoots : []
-        if (extraRoots.length > 0 && (args.sandbox_permissions ?? resolvedPolicy?.mode) === 'workspace-write') {
-          const own = await spellings(rt.botOf(self).workDir, memo)
-          const outsideRoots = []
-          for (const extraRoot of extraRoots) {
-            if (typeof extraRoot !== 'string' || !isAbsolute(extraRoot)
-              || !(await spellings(extraRoot, memo)).every(key => own.some(root => within(key, root)))) {
-              outsideRoots.push(extraRoot)
-            }
+        const own = await spellings(rt.botOf(self).workDir, memo)
+        const outsideRoots = []
+        for (const extraRoot of extraRoots) {
+          if (typeof extraRoot !== 'string' || !isAbsolute(extraRoot)
+            || !(await spellings(extraRoot, memo)).every(key => own.some(root => within(key, root)))) {
+            outsideRoots.push(extraRoot)
           }
-          if (outsideRoots.length > 0) {
-            const botName = rt.botOf(self).name
-            const summary = typeof args.description === 'string' && args.description.trim() !== '' ? args.description.trim() : name
-            await approve(exec, {
-              en: `Let ${botName} run ${summary} while its sandbox also allows writing outside its own folder (${outsideRoots.join(', ')})?`,
-              zh: `允许 ${botName} 在沙箱同时开放自身目录外写权限（${outsideRoots.join('、')}）的情况下运行 ${summary} 吗？`,
-            }, { cwd: base, sandboxMode: resolvedPolicy.mode, additionalWritableRoots: outsideRoots }, { allowFullAccess: true })
-          }
+        }
+        const baseOutside = typeof base !== 'string' || !isAbsolute(base)
+          || !(await spellings(base, memo)).every(key => own.some(root => within(key, root)))
+        if (baseOutside || outsideRoots.length > 0 || policyMode === 'danger-full-access') {
+          const botName = rt.botOf(self).name
+          const summary = typeof args.description === 'string' && args.description.trim() !== '' ? args.description.trim() : name
+          const outsideDetail = outsideRoots.length > 0
+            ? ` while its sandbox also allows writing outside its own folder (${outsideRoots.join(', ')})`
+            : ''
+          const outsideDetailZh = outsideRoots.length > 0
+            ? `（沙箱同时开放自身目录外写权限：${outsideRoots.join('、')}）`
+            : ''
+          await approve(exec, {
+            en: `Let ${botName} run ${summary}${outsideDetail || ' outside its own folder fence'}?`,
+            zh: `允许 ${botName} ${outsideDetailZh || '在自己的文件夹围栏之外'}运行 ${summary} 吗？`,
+          }, {
+            cwd: base,
+            ...(policyMode === undefined ? {} : { sandboxMode: policyMode }),
+            ...(outsideRoots.length > 0 ? { additionalWritableRoots: outsideRoots } : {}),
+          }, { allowFullAccess: true })
         }
       }
       return

@@ -1865,6 +1865,45 @@ test('run_code enforces private Bot, shared-state, API, secret fences and privat
   assert.equal(approval.requests.length, 3)
 })
 
+test('Private Bot shell approvals match run_code for cwd, extra writable roots and danger-full-access', async (t) => {
+  const approval = fakeApproval('allowed-once')
+  let policy = { mode: 'workspace-write' }
+  const { run, diary, team, project, agentOf, stop } = await start({
+    services: {
+      approval,
+      sandboxPolicy: { resolve: () => policy },
+    },
+  })
+  t.after(stop)
+  const privateAgent = agentOf(P)
+  privateAgent.session.header.cwd = diary
+
+  // Own folder under workspace-write needs no approval.
+  assert.deepEqual(await run('bash', { command: 'echo ok' }, P, privateAgent), { ran: true })
+  assert.equal(approval.requests.length, 0)
+
+  // Shell cwd outside the Bot's own folder requires approval.
+  privateAgent.session.header.cwd = team
+  assert.deepEqual(await run('bash', { command: 'echo ok' }, P, privateAgent), { ran: true })
+  assert.equal(approval.requests.length, 1)
+  assert.match(approval.requests[0].reason, /outside its own folder fence/)
+
+  // Extra writable roots outside the Bot's own folder require approval.
+  privateAgent.session.header.cwd = diary
+  policy = { mode: 'workspace-write', additionalWritableRoots: [project] }
+  assert.deepEqual(await run('bash', { command: 'echo ok' }, P, privateAgent), { ran: true })
+  assert.equal(approval.requests.length, 2)
+  assert.match(approval.requests[1].reason, /allows writing outside its own folder/)
+
+  // Standing danger-full-access and per-call escalation match run_code approval.
+  policy = { mode: 'danger-full-access' }
+  assert.deepEqual(await run('bash', { command: 'echo ok' }, P, privateAgent), { ran: true })
+  assert.equal(approval.requests.length, 3)
+  policy = { mode: 'workspace-write' }
+  assert.deepEqual(await run('bash', { command: 'echo ok', sandbox_permissions: 'danger-full-access', justification: 'test' }, P, privateAgent), { ran: true })
+  assert.equal(approval.requests.length, 4)
+})
+
 test('api file reference scanner uses its no-api fast path on large ordinary input', () => {
   const input = `echo ${'x'.repeat(143000)}`
   const start = performance.now()

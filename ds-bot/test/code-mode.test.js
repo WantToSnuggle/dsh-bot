@@ -917,9 +917,3 @@ for (const mode of ['code-only', 'layered']) test(`${mode} mode excludes browser
   assert.match(content(direct), /unknown tool "browser_exec"[\s\S]*run_code|bound browser_\* tools/)
   assert.doesNotMatch(content(direct), /tools\.browser_exec/)
 })
-
-
-
-
-
-

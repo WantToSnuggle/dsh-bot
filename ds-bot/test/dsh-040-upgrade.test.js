@@ -15,6 +15,7 @@ import { workspacePathOf } from '../src/host/services.js'
 import { derivePrivacyLists, STORAGE_MANIFEST } from '../src/host/storage-manifest.js'
 import { install as installTelemetry } from '../src/host/telemetry.js'
 import { install as installSessionLifecycle } from '../src/host/session-lifecycle.js'
+import { install as installSessionPool } from '../src/host/session-pool.js'
 import { fakeContext } from './fake-ctx.js'
 
 const REPO_ROOT = fileURLToPath(new URL('../..', import.meta.url))
@@ -158,4 +159,124 @@ test('session-lifecycle releases sessions on DSH 0.4.0 workspace/session-deleted
 test('tools.js HIDDEN_CONTEXTS hides DSH 0.4.0 session-environment:other-directories prompt section', () => {
   const src = readFileSync(join(REPO_ROOT, 'ds-bot', 'src', 'host', 'tools.js'), 'utf8')
   assert.match(src, /HIDDEN_CONTEXTS\s*=\s*new Set\([^)]*'session-environment:other-directories'/)
+})
+
+function sessionPoolHarness({ archived = [], lifetimeSignal, dataFork = false } = {}) {
+  const disposed = []
+  const forkCalls = []
+  const createFromDataCalls = []
+  const agent = {
+    id: 's1',
+    session: {
+      id: 's1',
+      header: { id: 's1', cwd: '/tmp/team' },
+      requestHeader: () => ({ config: { provider: 'deepseek', model: 'v4-pro' } }),
+    },
+    status: 'idle',
+    inbox: { nextStep: [], nextTurn: [] },
+  }
+  const agents = {
+    get: () => undefined,
+    list: () => [],
+    create: async () => { throw new Error('not exercised') },
+    requireFactory: () => {},
+    async resume(request) {
+      await request.setup?.({ on() { return () => {} } }, agent)
+      return { agent, dispose: async () => { disposed.push(agent.id) } }
+    },
+  }
+  if (dataFork) {
+    agents.createFromData = async (data, options) => {
+      createFromDataCalls.push(options)
+      return { agent: { session: { append() {} } }, dispose: async () => {} }
+    }
+  }
+  const sessionController = {
+    lifetime: lifetimeSignal === undefined ? undefined : { signal: lifetimeSignal },
+    prompt: async () => {},
+    selectModel: async () => {},
+    updateQueue: async () => {},
+    rename: async () => {},
+    async *follow() {},
+  }
+  const events = [{ seq: 0, type: 'turn/start' }, { seq: 1, type: 'turn/end' }]
+  const registry = { archivedSessionIds: archived, get: () => undefined, list: () => [] }
+  const services = {
+    agents,
+    sessionController,
+    sessionQuery: {
+      async observeSession() {
+        return {
+          header: { id: 's1', cwd: '/tmp/team' },
+          persistedEventCount: events.length,
+          projections: { values: {} },
+          events,
+          ...(dataFork ? {
+            data: {
+              async readEvents() { return events },
+              async fork(childId, options) { forkCalls.push({ childId, options }); return { header: { id: childId } } },
+            },
+          } : {}),
+          [Symbol.dispose]() {},
+        }
+      },
+    },
+    agentDefaultModel: { currentSelection: () => ({ provider: 'deepseek', model: 'v4-pro', reasoningEffort: 'low' }) },
+    sessions: { get: () => undefined, list: () => [] },
+    workspaceRegistry: registry,
+  }
+  const ctx = fakeContext({ services })
+  ctx.sessionController = sessionController
+  ctx.workspaceRegistry = registry
+  const rt = {
+    ctx,
+    state: { bots: {}, rooms: {} },
+    chatOwners: new Map(),
+    groupOwners: new Map(),
+    taskOwners: new Map(),
+    pastOwners: new Map(),
+    roomOwners: new Map(),
+    config: { idleUnloadMs: false },
+    warn: () => {},
+  }
+  installSessionPool(rt)
+  return { ctx, rt, disposed, forkCalls, createFromDataCalls }
+}
+
+test('session-pool releases non-archived current Bot on session-stop but keeps archived chat for unarchive', async () => {
+  const archived = []
+  const { ctx, rt, disposed } = sessionPoolHarness({ archived })
+  rt.isBotSession = id => id === 's1'
+  await rt.resolveAgent('s1')
+  assert.deepEqual(rt.sessionPoolStats().ownedIds, ['s1'])
+  const listeners = ctx.listeners.get('workspace/session-stop') ?? []
+  assert.ok(listeners.length > 0)
+
+  // Archival with stopActivity: keep the handle alive for the follow-up unarchive.
+  archived.push('s1')
+  for (const listener of listeners) await listener({ sessionIds: ['s1'] })
+  assert.deepEqual(disposed, [])
+  assert.deepEqual(rt.sessionPoolStats().ownedIds, ['s1'])
+
+  // Permanent deletion of the current Bot chat: release its write handle.
+  archived.length = 0
+  for (const listener of listeners) await listener({ sessionIds: ['s1'] })
+  assert.deepEqual(disposed, ['s1'])
+  assert.deepEqual(rt.sessionPoolStats().ownedIds, [])
+  await ctx.dispose()
+})
+
+test('forkManagedSession forwards AbortSignal to SessionData.fork and createFromData', async () => {
+  const lifetime = new AbortController().signal
+  const { ctx, rt, forkCalls, createFromDataCalls } = sessionPoolHarness({ dataFork: true, lifetimeSignal: lifetime })
+  const result = await rt.forkManagedSession({ sessionId: 's1' })
+  assert.match(result.sessionId, /^session-/)
+  assert.equal(forkCalls[0].options.signal, lifetime)
+  assert.equal(createFromDataCalls[0].signal, lifetime)
+
+  const explicit = new AbortController().signal
+  await rt.forkManagedSession({ sessionId: 's1', signal: explicit })
+  assert.equal(forkCalls[1].options.signal, explicit)
+  assert.equal(createFromDataCalls[1].signal, explicit)
+  await ctx.dispose()
 })
