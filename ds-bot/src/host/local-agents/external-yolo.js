@@ -95,11 +95,6 @@ function toolOf(call, kind) {
 // Judging that metadata alone makes every Trae edit look like an unknown target,
 // so recover the target and the new text from the call the host already merged.
 const TARGET_KEYS = ['file_path', 'path', 'filePath', 'file', 'dir', 'directory', 'target_path']
-const CONTENT_KEYS = [
-  'content', 'contents', 'text', 'body', 'message', 'prompt',
-  'new_string', 'old_string', 'newText', 'oldText', 'file_text', 'fileText',
-  'diff', 'patch', 'replacement',
-]
 // Content keys that carry the new text itself, as opposed to a diff wrapper.
 // A diff still counts as content for the gate, but it must not stop us from
 // recovering the plain text a CLI put in its tool_call content blocks.
