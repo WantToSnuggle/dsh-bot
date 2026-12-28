@@ -1,7 +1,7 @@
 // DS Bot's side of perm-gate's external-action YOLO contract.
 //
 // dsh-perm-gate judges DSH tool calls; an ACP engine's permission prompt is not
-// one. It reaches DS Bot over the wire (doubao-cli, trae-cli) and is bridged
+// one. It reaches DS Bot over the wire (doubao-cli, trae-cli, codebuddy, opencode) and is bridged
 // through approve_agent_action carrying the real call as `evidence`. When the
 // plugin publishes its adjudicator, hand it that real call and accept only an
 // explicit allow/deny; anything else (plugin absent, another contract, a
@@ -13,8 +13,8 @@ import { isAbsolute } from 'node:path'
 export const EXTERNAL_YOLO_SERVICE = 'permGateExternalYolo'
 export const EXTERNAL_YOLO_CONTRACT = 1
 
-// The two ACP engines whose permission prompts the YOLO gate adjudicates.
-const YOLO_ENGINES = new Set(['doubao-cli', 'trae-cli'])
+// The ACP engines whose permission prompts the YOLO gate adjudicates.
+const YOLO_ENGINES = new Set(['doubao-cli', 'trae-cli', 'codebuddy', 'opencode'])
 
 // Executable names of those engines for custom ACP entries, which have no
 // built-in `id`. Values are the engine ids YOLO_ENGINES is keyed by.
@@ -22,6 +22,9 @@ const ENGINE_BY_COMMAND = new Map([
   ['doubao', 'doubao-cli'],
   ['traecli', 'trae-cli'],
   ['trae-cli', 'trae-cli'],
+  ['codebuddy', 'codebuddy'],
+  ['codebuddy-code', 'codebuddy'],
+  ['opencode', 'opencode'],
 ])
 
 // ACP tool kinds that map onto a DSH tool name perm-gate already understands.
@@ -86,6 +89,53 @@ function toolOf(call, kind) {
   return SHELL_TOOL_NAMES.has(name) ? 'shell' : 'acp'
 }
 
+// Trae sends the real edit in the preceding tool_call notification (a diff in
+// content and the touched paths in locations), while the permission request's
+// rawInput carries only bookkeeping (threadId, turnId, itemId, startedAtMs).
+// Judging that metadata alone makes every Trae edit look like an unknown target,
+// so recover the target and the new text from the call the host already merged.
+const TARGET_KEYS = ['file_path', 'path', 'filePath', 'file', 'dir', 'directory', 'target_path']
+const CONTENT_KEYS = [
+  'content', 'contents', 'text', 'body', 'message', 'prompt',
+  'new_string', 'old_string', 'newText', 'oldText', 'file_text', 'fileText',
+  'diff', 'patch', 'replacement',
+]
+// Content keys that carry the new text itself, as opposed to a diff wrapper.
+// A diff still counts as content for the gate, but it must not stop us from
+// recovering the plain text a CLI put in its tool_call content blocks.
+const DIRECT_CONTENT_KEYS = [
+  'content', 'contents', 'text', 'body', 'message', 'prompt',
+  'new_string', 'old_string', 'newText', 'oldText', 'file_text', 'fileText',
+]
+const FILE_TOOLS = new Set(['edit', 'write', 'delete'])
+const FILE_KINDS = new Set(['edit', 'move', 'delete'])
+const hasString = (args, keys) => keys.some(key => typeof args[key] === 'string' && args[key].trim() !== '')
+
+function acpCallPaths(call) {
+  const out = []
+  const add = (value) => {
+    if (typeof value !== 'string') return
+    const path = value.trim()
+    if (path !== '' && !out.includes(path)) out.push(path)
+  }
+  if (Array.isArray(call?.locations)) for (const location of call.locations) if (isObject(location)) add(location.path)
+  if (Array.isArray(call?.content)) for (const block of call.content) if (isObject(block)) add(block.path)
+  return out
+}
+
+function acpCallText(call) {
+  if (!Array.isArray(call?.content)) return undefined
+  const parts = []
+  for (const block of call.content) {
+    if (!isObject(block)) continue
+    if (typeof block.newText === 'string') parts.push(block.newText)
+    else if (block.type === 'content' && isObject(block.content) && block.content.type === 'text' && typeof block.content.text === 'string') {
+      parts.push(block.content.text)
+    }
+  }
+  return parts.length > 0 ? parts.join('\n') : undefined
+}
+
 /**
  * The adjudication request for one bridged ACP permission prompt, or undefined
  * when the prompt is not an in-scope external action (another engine, another
@@ -100,16 +150,42 @@ export function externalYoloRequest(exec, args, approvalEvidence) {
   const input = inputOf(call)
   const commandText = commandTextOf(input)
   const kind = typeof call.kind === 'string' ? call.kind.toLowerCase() : ''
-  const gateArguments = { ...input }
+  const tool = toolOf(call, kind)
+  let gateArguments = { ...input }
   // A command-bearing call must reach the gate as one, whichever key the CLI used.
   if (commandText !== undefined && gateArguments.command === undefined) gateArguments.command = commandText
+  // Some ACP engines (Trae) put only bookkeeping in rawInput and carry the real
+  // edit in content/locations. Fill only what the input lacks, so an engine that
+  // already supplies real arguments is untouched.
+  if (FILE_TOOLS.has(tool) || FILE_KINDS.has(kind)) {
+    const paths = acpCallPaths(call)
+    // OpenCode names its target `filepath` (all lowercase). It is not one of
+    // the gate's target keys, so keep it as the reported target too.
+    const pathAlias = typeof gateArguments.filepath === 'string' ? gateArguments.filepath.trim() : ''
+    if (pathAlias !== '' && !paths.includes(pathAlias)) paths.unshift(pathAlias)
+    if (!hasString(gateArguments, DIRECT_CONTENT_KEYS)) {
+      const content = acpCallText(call)
+        ?? (pathAlias !== '' && typeof gateArguments.diff === 'string' && gateArguments.diff !== '' ? gateArguments.diff : undefined)
+      // Put recovered text first: the gate's lexical workspace check reads only
+      // the first absolute path in the serialized arguments. Bookkeeping fields
+      // or the injected target path would otherwise mask an outside path named
+      // inside the recovered diff text. OpenCode sends `filepath` before `diff`
+      // and puts the new text in content blocks, so without this the workspace
+      // path in `filepath` would mask an outside path in the edit body.
+      if (content !== undefined) gateArguments = { content, ...gateArguments }
+    }
+    if (paths.length > 0) {
+      if (!hasString(gateArguments, TARGET_KEYS)) gateArguments.file_path = paths[0]
+      if (gateArguments.files === undefined) gateArguments.files = [...paths]
+    }
+  }
   const rawCwd = typeof input.cwd === 'string' && isAbsolute(input.cwd) ? input.cwd : undefined
   const cwd = rawCwd ?? (typeof approvalEvidence.cwd === 'string' ? approvalEvidence.cwd : undefined)
   const callId = exec.rootCallId ?? exec.callId
   return {
     agent: exec.agent,
     ...(callId !== undefined ? { callId } : {}),
-    tool: toolOf(call, kind),
+    tool,
     arguments: gateArguments,
     ...(commandText !== undefined ? { commandText } : {}),
     ...(cwd !== undefined ? { cwd } : {}),

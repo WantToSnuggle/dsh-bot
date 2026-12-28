@@ -27,6 +27,19 @@ const BLOCKED_PROFILE_ENV = new Set([
 ])
 const BLOCKED_PROFILE_ENV_PREFIX = ['DS_BOT_', 'DSH_', 'ANTIGRAVITY_', 'AGY_', 'DEEPSEEK_', 'DYLD_']
 
+// OpenCode edits and commands are auto-approved by default, so its permission
+// bridge (and the YOLO gate behind it) would never see them. Ask explicitly in
+// process so every edit and command prompt reaches DS Bot's normal approval card
+// or the external YOLO adjudicator, whichever the session's preset selects.
+const OPENCODE_PERMISSION_ENV = Object.freeze({
+  OPENCODE_CONFIG_CONTENT: JSON.stringify({ permission: { edit: 'ask', bash: 'ask' } }),
+})
+const isOpenCodeCommand = (command) => {
+  if (typeof command !== 'string') return false
+  const executable = command.trim().split(/[\\/]/).pop() ?? ''
+  return executable.toLowerCase().replace(/\.[^.]+$/, '') === 'opencode'
+}
+
 // `args` run verbatim (no shell). `env` merges over the sanitized environment.
 // `signedIn` checks a CLI status command, a credential file (in the home
 // directory or the per-user app data folder), or a Keychain item (see probeSignIn).
@@ -167,6 +180,7 @@ const CLIS = {
   // so a separate PID does not isolate per-Bot secrets; fail closed on secret env.
   'opencode': {
     name: 'OpenCode', kind: 'acp', command: 'opencode', args: ['acp'], version: ['--version'], signIn: 'opencode auth login', modelScopedThoughtLevels: true,
+    env: OPENCODE_PERMISSION_ENV,
     supportsSecretEnv: false,
     signedIn: { openCodeAuth: true },
   },
@@ -881,6 +895,7 @@ export function engineOf(route, custom = [], profiles = [], { home, platform = p
         command: entry.command,
         args: entry.args ?? [],
         custom: true,
+        ...(isOpenCodeCommand(entry.command) ? { env: OPENCODE_PERMISSION_ENV } : {}),
         supportsSecretEnv: entry.supportsSecretEnv === true,
       }
     }

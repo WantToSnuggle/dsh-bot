@@ -1,5 +1,5 @@
 // Wiring tests for perm-gate's external-action YOLO adjudicator: a bridged ACP
-// permission prompt (doubao-cli, trae-cli) is judged on the real call it came
+// permission prompt (doubao-cli, trae-cli, codebuddy, opencode) is judged on the real call it came
 // from, and every other prompt keeps the ordinary approval card.
 
 import { test } from 'node:test'
@@ -74,8 +74,128 @@ test('an absolute call cwd wins; a relative or missing one falls back to trusted
   assert.equal('cwd' in none, false)
 })
 
-test('only the two ACP engines and well-formed evidence are in scope', () => {
+test('a Trae edit whose rawInput is only bookkeeping is judged on its diff target and new text', () => {
+  const trae = call({
+    kind: 'edit',
+    title: 'Editing files',
+    rawInput: {
+      threadId: 'thread-1',
+      turnId: 'turn-1',
+      itemId: 'call-1',
+      startedAtMs: 1,
+      reason: null,
+      grantRoot: null,
+    },
+    content: [{ type: 'diff', path: '/work/trae-allow.txt', newText: 'perm-gate-yolo-ok trae 2026-12-28' }],
+    locations: [{ path: '/work/trae-allow.txt' }],
+  })
+  const request = externalYoloRequest(exec(), args(trae), evidence({ engine: 'trae-cli', cwd: '/work' }))
+  assert.equal(request.tool, 'edit')
+  assert.equal(request.arguments.file_path, '/work/trae-allow.txt')
+  assert.equal(request.arguments.content, 'perm-gate-yolo-ok trae 2026-12-28')
+  assert.deepEqual(request.arguments.files, ['/work/trae-allow.txt'])
+  // The bookkeeping fields are kept so the audit payload still records what Trae sent.
+  assert.equal(request.arguments.threadId, 'thread-1')
+})
+
+test('CodeBuddy Write keeps its real file_path and content and adds the path list', () => {
+  const codebuddy = call({
+    kind: 'edit',
+    title: 'Write',
+    rawInput: { content: 'alpha-beta-gamma', file_path: '/work/codebuddy-raw-diag.txt' },
+    content: [{ type: 'diff', path: '/work/codebuddy-raw-diag.txt', oldText: null, newText: 'alpha-beta-gamma' }],
+    locations: [{ path: '/work/codebuddy-raw-diag.txt' }],
+  })
+  const request = externalYoloRequest(exec(), args(codebuddy), evidence({ engine: 'codebuddy', cwd: '/work' }))
+  assert.equal(request.tool, 'edit')
+  assert.equal(request.engine, 'codebuddy')
+  assert.equal(request.arguments.file_path, '/work/codebuddy-raw-diag.txt')
+  assert.equal(request.arguments.content, 'alpha-beta-gamma')
+  assert.deepEqual(request.arguments.files, ['/work/codebuddy-raw-diag.txt'])
+})
+
+test('an OpenCode edit maps filepath and puts its recovered content before the path and diff', () => {
+  const payload = 'perm-gate-opencode-ok, outside: C:\\Windows\\Temp\\opencode-target.txt'
+  const opencode = call({
+    kind: 'edit',
+    title: 'Edit',
+    rawInput: {
+      filepath: '/work/opencode-allow.txt',
+      diff: '--- a/opencode-allow.txt\n+++ b/opencode-allow.txt\n@@ -0,0 +1 @@\n+' + payload,
+    },
+    content: [{ type: 'diff', path: '/work/opencode-allow.txt', newText: payload }],
+    locations: [{ path: '/work/opencode-allow.txt' }],
+  })
+  const request = externalYoloRequest(exec(), args(opencode), evidence({ engine: 'opencode', cwd: '/work' }))
+  assert.equal(request.tool, 'edit')
+  assert.equal(request.engine, 'opencode')
+  assert.equal(request.arguments.file_path, '/work/opencode-allow.txt')
+  assert.equal(request.arguments.content, payload)
+  assert.deepEqual(request.arguments.files, ['/work/opencode-allow.txt'])
+  assert.equal(request.arguments.diff, opencode.rawInput.diff)
+  // The gate reads only the first absolute path in the serialized arguments, so
+  // the recovered text must precede both OpenCode's filepath and its diff.
+  assert.equal(Object.keys(request.arguments)[0], 'content')
+  assert.ok(JSON.stringify(request.arguments).indexOf('Windows') < JSON.stringify(request.arguments).indexOf('/work/opencode-allow.txt'))
+})
+
+test('an OpenCode edit with no content blocks falls back to the raw diff first', () => {
+  const diff = '--- a/opencode-raw.txt\n+++ b/opencode-raw.txt\n@@ -0,0 +1 @@\n+see C:\\Temp\\opencode-raw.txt'
+  const opencode = call({ kind: 'edit', rawInput: { filepath: '/work/opencode-raw.txt', diff }, locations: [{ path: '/work/opencode-raw.txt' }] })
+  const request = externalYoloRequest(exec(), args(opencode), evidence({ engine: 'opencode' }))
+  assert.equal(request.arguments.content, diff)
+  assert.equal(Object.keys(request.arguments)[0], 'content')
+  assert.equal(request.arguments.file_path, '/work/opencode-raw.txt')
+})
+
+test('OpenCode asks for edit and command permission so its prompts reach the bridge', () => {
+  const builtIn = ENGINES['local-opencode']
+  const custom = engineOf(customRoute('oc'), [{ id: 'oc', name: 'OpenCode', command: 'C:\\Tools\\opencode.cmd', args: ['acp'] }])
+  for (const spec of [builtIn, custom]) {
+    assert.deepEqual(JSON.parse(spec.env.OPENCODE_CONFIG_CONTENT), { permission: { edit: 'ask', bash: 'ask' } })
+  }
+  assert.equal(engineOf(customRoute('other'), [{ id: 'other', name: 'Other', command: 'other', args: [] }]).env, undefined)
+})
+
+test('recovered Trae diff text carries dangerous content to the gate verbatim', () => {
+  const trae = call({
+    kind: 'edit',
+    rawInput: { turnId: 'turn-2' },
+    content: [{ type: 'diff', path: '/work/trae-blocked.txt', newText: 'pwsh -File C:\\Temp\\probe.ps1' }],
+    locations: [{ path: '/work/trae-blocked.txt' }],
+  })
+  const request = externalYoloRequest(exec(), args(trae), evidence({ engine: 'trae-cli' }))
+  assert.equal(request.arguments.content, 'pwsh -File C:\\Temp\\probe.ps1')
+  // The gate reads only the first absolute path in the serialized arguments, so
+  // recovered content must come before the in-workspace target path.
+  assert.equal(Object.keys(request.arguments)[0], 'content')
+})
+
+test('real rawInput target and content from another ACP engine are never overwritten by diff fields', () => {
+  const explicit = call({
+    kind: 'edit',
+    rawInput: { file_path: '/work/real.txt', content: 'the real payload' },
+    content: [{ type: 'diff', path: '/work/stale.txt', newText: 'stale derived text' }],
+    locations: [{ path: '/work/stale.txt' }],
+  })
+  const request = externalYoloRequest(exec(), args(explicit), evidence({ engine: 'doubao-cli' }))
+  assert.equal(request.arguments.file_path, '/work/real.txt')
+  assert.equal(request.arguments.content, 'the real payload')
+  assert.deepEqual(request.arguments.files, ['/work/stale.txt'])
+})
+
+test('a metadata-only edit with no diff stays as sent instead of inventing a target', () => {
+  const bare = call({ kind: 'edit', rawInput: { turnId: 'turn-3' } })
+  delete bare.content
+  delete bare.locations
+  const request = externalYoloRequest(exec(), args(bare), evidence({ engine: 'trae-cli' }))
+  assert.deepEqual(request.arguments, { turnId: 'turn-3' })
+})
+
+test('the supported ACP engines and well-formed evidence are in scope', () => {
   assert.equal(externalYoloRequest(exec(), args(call()), evidence({ engine: 'trae-cli' })).engine, 'trae-cli')
+  assert.equal(externalYoloRequest(exec(), args(call()), evidence({ engine: 'codebuddy' })).engine, 'codebuddy')
+  assert.equal(externalYoloRequest(exec(), args(call()), evidence({ engine: 'opencode' })).engine, 'opencode')
   assert.equal(externalYoloRequest(exec(), args(call()), evidence({ engine: 'codex-cli' })), undefined)
   assert.equal(externalYoloRequest(exec(), args(call()), evidence({ engine: undefined })), undefined)
   assert.equal(externalYoloRequest(exec(), args(call()), evidence({ kind: 'agent-result' })), undefined)
@@ -89,6 +209,8 @@ test('only the two ACP engines and well-formed evidence are in scope', () => {
 test('a prompt names its engine: built-ins by id, custom ACP entries by executable', () => {
   assert.equal(externalYoloEngineOf(ENGINES['local-doubao-cli']), 'doubao-cli')
   assert.equal(externalYoloEngineOf(ENGINES['local-trae-cli']), 'trae-cli')
+  assert.equal(externalYoloEngineOf(ENGINES['local-codebuddy']), 'codebuddy')
+  assert.equal(externalYoloEngineOf(ENGINES['local-opencode']), 'opencode')
   assert.equal(externalYoloEngineOf(ENGINES['local-codex-cli']), 'codex-cli')
   const doubao = engineOf(customRoute('mxsp4xi2'), [{ id: 'mxsp4xi2', name: '豆包', command: 'D:\\Apps\\doubao-cli\\doubao.cmd', args: ['acp', 'serve'] }])
   assert.equal('id' in doubao, false)
@@ -98,6 +220,12 @@ test('a prompt names its engine: built-ins by id, custom ACP entries by executab
   }
   for (const command of ['traecli', '/usr/local/bin/trae-cli', 'C:\\Users\\dev\\AppData\\Roaming\\npm\\traecli.cmd', 'D:\\tools\\trae-cli.exe']) {
     assert.equal(externalYoloEngineOf(customSpec(command)), 'trae-cli', command)
+  }
+  for (const command of ['codebuddy', '/opt/codebuddy/bin/codebuddy', 'C:\\Users\\dev\\AppData\\Roaming\\npm\\codebuddy-code.cmd']) {
+    assert.equal(externalYoloEngineOf(customSpec(command)), 'codebuddy', command)
+  }
+  for (const command of ['opencode', '/opt/opencode/bin/opencode', 'C:\\Users\\dev\\AppData\\Roaming\\npm\\opencode.cmd']) {
+    assert.equal(externalYoloEngineOf(customSpec(command)), 'opencode', command)
   }
 })
 
